@@ -1,5 +1,6 @@
 """Tests for bin/deploy without Podman: python3 -m unittest discover -s tests"""
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -55,6 +56,19 @@ class Releases(unittest.TestCase):
                    {"app": {"port": 8001, "health": "/"}}, {"app": {"port": 8000, "health": "/up"}}):
             self.assertNotEqual(base, self.load(**kw)["hello"]["key"], kw)
 
+    def test_test_env(self):
+        app = {"port": 8000, "health": "/"}
+        plain, one, two = (self.load(app={**app, **x})["hello"] for x in (
+            {}, {"test_env": {"A": "1"}}, {"test_env": {"A": "2"}}))
+        # An app without test_env keeps the key it had before test_env existed.
+        old = {"name": "hello", "commit": SHA, "probe": "c" + D, **app, "compose": "services: {}"}
+        self.assertEqual(plain["key"], hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()[:16])
+        self.assertEqual(len({plain["key"], one["key"], two["key"]}), 3)
+        for env in (None, [], "A=1", {"a": "1"}, {"A=B": "1"}, {"": "1"}, {"A": 1}, {"A": ""}, {"A": None},
+                    {"A": "1\n2"}, {"A\n": "1"}, {"A": "x" * 201}):
+            with self.assertRaisesRegex(deploy.DeployError, "bad test_env", msg=env):
+                self.load(app={**app, "test_env": env})
+
     def test_refused(self):
         ok = {"version": 1, "probe": "c" + D, "apps": {}}
         for release in ({**ok, "version": 2}, {**ok, "extra": 1}, {**ok, "probe": "curl:latest"}, {**ok, "apps": []},
@@ -69,6 +83,22 @@ class Releases(unittest.TestCase):
         for raw in ("no", "[]", '{"version":1,"version":1,"probe":"","apps":{}}'):
             with self.assertRaises(deploy.DeployError, msg=raw):
                 self.load(raw=raw)
+
+
+class Candidates(unittest.TestCase):
+    def test_gets_only_test_env(self):
+        ran = []
+        spec = {"name": "app", "port": 1, "health": "/", "compose": "secrets: [real]", "test_env": {"A": "x y", "B": "--privileged"}}
+        with mock.patch.object(deploy, "run", lambda *cmd, **kw: ran.append(cmd)), \
+                mock.patch.object(deploy, "probe", lambda *a: True):
+            deploy.check_candidate(spec, "IMG")
+            deploy.check_candidate({k: v for k, v in spec.items() if k != "test_env"}, "IMG")
+        self.assertIn(("podman", "network", "create", "--internal", "release-candidate-app"), ran)
+        with_env, without = (c for c in ran if c[:2] == ("podman", "run"))
+        self.assertEqual(with_env[-5:], ("-e", "A=x y", "-e", "B=--privileged", "IMG"))
+        self.assertEqual(with_env[:-5], without[:-1])
+        for flag in ("--secret", "-v", "--volume", "--mount", "-p", "--publish", "--env-file"):
+            self.assertNotIn(flag, with_env)
 
 
 class Deploying(unittest.TestCase):
