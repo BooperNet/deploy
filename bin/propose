@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Open a release PR as the release bot. See README.md.
+
+    propose hello                              the newest commit that passed CI
+    propose hello --commit SHA [--rollback]    a specific commit
+    propose hello --dry-run                    only show what it would do
+
+The bot can open release PRs, but not approve or merge them. This script starts
+itself again in a container, the only place where the bot's key is mounted. Run
+an installed copy, never one from a checkout that could hold unapproved changes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+APP_ID = "6011276"  # boopernet-release
+INSTALLATION = "187927001"
+OWNER, DEPLOY = "BooperNet", "BooperNet/deploy"
+SECRET = "release_bot_key"
+CHECK, ACTIONS_APP = "ci / result", 15368  # the name alone could be faked
+RECENT = 30  # how many commits to look through
+
+NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+
+IMAGE = "localhost/boopernet-release-bot:latest"
+CONTAINERFILE = """\
+FROM docker.io/library/python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
+RUN apk add --no-cache openssl
+USER 10001:10001
+"""
+
+
+class ProposeError(Exception):
+    pass
+
+
+# --- GitHub ---------------------------------------------------------------------
+
+def b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def app_jwt(key_path: str) -> str:
+    now = int(time.time())
+    claims = {"iat": now - 60, "exp": now + 300, "iss": APP_ID}
+    msg = f"{b64(json.dumps({'alg': 'RS256', 'typ': 'JWT'}).encode())}.{b64(json.dumps(claims).encode())}"
+    proc = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key_path],
+                          input=msg.encode(), capture_output=True)
+    if proc.returncode or not proc.stdout:
+        raise ProposeError("couldn't sign with the bot's key")
+    return f"{msg}.{b64(proc.stdout)}"
+
+
+class GitHub:
+    def __init__(self, token: str) -> None:
+        self.token = token
+
+    def call(self, method: str, path: str, body: dict | None = None, missing_ok: bool = False):
+        req = urllib.request.Request(
+            f"https://api.github.com{path}", method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"Authorization": f"Bearer {self.token}", "Accept": "application/vnd.github+json",
+                     "Content-Type": "application/json", "User-Agent": "boopernet-release-bot"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                text = resp.read()
+        except urllib.error.HTTPError as e:
+            if missing_ok and e.code == 404:
+                return None
+            try:
+                why = json.loads(e.read()).get("message", "")
+            except (ValueError, AttributeError):
+                why = ""
+            raise ProposeError(f"GitHub {e.code} on {method} {path.split('?')[0]}: {why}") from None
+        except urllib.error.URLError as e:
+            raise ProposeError(f"couldn't reach GitHub: {e.reason}") from None
+        return json.loads(text) if text else {}
+
+
+def bot_token() -> str:
+    """Only for the deploy repository. GitHub ends it after an hour; we revoke it."""
+    return GitHub(app_jwt(f"/run/secrets/{SECRET}")).call(
+        "POST", f"/app/installations/{INSTALLATION}/access_tokens",
+        {"repositories": [DEPLOY.split("/")[1]],
+         "permissions": {"contents": "write", "pull_requests": "write"}})["token"]
+
+
+# --- choosing a commit ----------------------------------------------------------
+
+def passed_ci(gh, repo: str, sha: str) -> bool:
+    query = urllib.parse.urlencode({"check_name": CHECK, "app_id": ACTIONS_APP, "filter": "latest", "per_page": 100})
+    runs = gh.call("GET", f"/repos/{repo}/commits/{sha}/check-runs?{query}")["check_runs"]
+    ours = [r for r in runs if r["name"] == CHECK and (r.get("app") or {}).get("id") == ACTIONS_APP]
+    return bool(ours) and all(r["status"] == "completed" and r["conclusion"] == "success" for r in ours)
+
+
+def newest_passing(gh, repo: str) -> tuple[str, int]:
+    """The newest commit on main that passed CI, and how many newer ones didn't."""
+    commits = gh.call("GET", f"/repos/{repo}/commits?sha=main&per_page={RECENT}")
+    for skipped, c in enumerate(commits):
+        if passed_ci(gh, repo, c["sha"]):
+            return c["sha"], skipped
+    raise ProposeError(f"none of the last {RECENT} commits on {repo}'s main passed {CHECK!r}")
+
+
+def relation(gh, repo: str, base: str, head: str) -> str:
+    return gh.call("GET", f"/repos/{repo}/compare/{base}...{head}?per_page=1")["status"]
+
+
+def choose(gh, name: str, current: str | None, commit: str | None, rollback: bool) -> tuple[str, int] | None:
+    """The commit to propose, and how many newer ones were skipped. None: already released."""
+    repo, skipped = f"{OWNER}/{name}", 0
+    if commit:
+        if relation(gh, repo, commit, "main") not in ("ahead", "identical"):
+            raise ProposeError(f"{commit[:12]} isn't on {name}'s main")
+        if not passed_ci(gh, repo, commit):
+            raise ProposeError(f"{commit[:12]} hasn't passed {CHECK!r}")
+    else:
+        commit, skipped = newest_passing(gh, repo)
+    if commit == current:
+        return None
+    if current:
+        status = relation(gh, repo, current, commit)
+        if status != ("behind" if rollback else "ahead"):
+            hint = "; to go back, use --commit with --rollback" if status == "behind" else ""
+            raise ProposeError(f"{commit[:12]} is {status}, compared with the release ({current[:12]}){hint}")
+    elif rollback:
+        raise ProposeError(f"{name} has no release to go back from")
+    return commit, skipped
+
+
+# --- proposing ------------------------------------------------------------------
+
+def body(name: str, current: str | None, commit: str, rollback: bool, skipped: int) -> str:
+    # No commit messages: agents can write those, and this is what gets reviewed.
+    url = f"https://github.com/{OWNER}/{name}"
+    if not current:
+        changes = f"First release, at [{commit[:12]}]({url}/commits/{commit})"
+    elif rollback:
+        changes = (f"**Goes back to an older commit.** [What it removes]({url}/compare/{commit}...{current}). "
+                   "Data isn't rolled back.")
+    else:
+        changes = f"[What changes: {current[:12]}...{commit[:12]}]({url}/compare/{current}...{commit})"
+    lines = [f"Proposes `{name}` at commit `{commit}`, which passed `{CHECK}`.", "", f"- {changes}"]
+    if skipped:
+        lines.append(f"- Leaves out {skipped} newer commit(s) that haven't passed CI.")
+    lines += ["- Doesn't change any config. The config already on `main` is part of the release.", "",
+              "**Approving and merging this approves the release.** It doesn't deploy it. Check the "
+              "changes above, and the summary of the `release` check, before approving.", "",
+              "Opened by the release bot, which can't approve or merge it."]
+    return "\n".join(lines)
+
+
+def propose(gh, name: str, commit: str | None, rollback: bool, dry_run: bool) -> str:
+    base = gh.call("GET", f"/repos/{DEPLOY}/git/ref/heads/main")["object"]["sha"]
+    file = gh.call("GET", f"/repos/{DEPLOY}/contents/release.json?ref={base}")
+    release = json.loads(base64.b64decode(file["content"]))
+    if release.get("version") != 1 or not isinstance(release.get("apps"), dict):
+        raise ProposeError("release.json has an unknown format")
+    if gh.call("GET", f"/repos/{DEPLOY}/contents/apps/{name}/app.json?ref={base}", missing_ok=True) is None:
+        raise ProposeError(f"there's no apps/{name} in {DEPLOY}; add its config first, in its own PR")
+    current = release["apps"].get(name)
+    chosen = choose(gh, name, current, commit, rollback)
+    if not chosen:
+        return f"{name}: {current[:12]} is already the approved release; nothing to propose"
+    sha, skipped = chosen
+
+    branch = f"release/{name}-{sha[:12]}-{base[:7]}"
+    head = urllib.parse.quote(f"{OWNER}:{branch}", safe="")
+    open_prs = gh.call("GET", f"/repos/{DEPLOY}/pulls?state=open&head={head}")
+    if open_prs:
+        return f"{name}: already proposed in {open_prs[0]['html_url']}"
+    text = body(name, current, sha, rollback, skipped)
+    if dry_run:
+        return f"{name}: would propose {sha[:12]} (now {current[:12] if current else 'none'})\n\n{text}"
+
+    release["apps"][name] = sha
+    # A branch of ours without an open PR: from an earlier try that failed, or a closed PR.
+    if gh.call("GET", f"/repos/{DEPLOY}/git/ref/heads/{branch}", missing_ok=True) is not None:
+        gh.call("DELETE", f"/repos/{DEPLOY}/git/refs/heads/{branch}")
+    gh.call("POST", f"/repos/{DEPLOY}/git/refs", {"ref": f"refs/heads/{branch}", "sha": base})
+    try:
+        title = f"{'Roll back' if rollback else 'Release'} {name} {sha[:12]}"
+        gh.call("PUT", f"/repos/{DEPLOY}/contents/release.json", {
+            "message": title, "branch": branch, "sha": file["sha"],
+            "content": base64.b64encode((json.dumps(release, indent=2) + "\n").encode()).decode()})
+        pr = gh.call("POST", f"/repos/{DEPLOY}/pulls",
+                     {"title": title, "head": branch, "base": "main", "body": text})
+    except ProposeError:
+        try:
+            gh.call("DELETE", f"/repos/{DEPLOY}/git/refs/heads/{branch}")
+        except ProposeError:
+            pass  # the next try removes it
+        raise
+    return f"{name}: proposed {sha[:12]} in {pr['html_url']}"
+
+
+# --- running --------------------------------------------------------------------
+
+def in_container(args: argparse.Namespace) -> None:
+    gh = GitHub(bot_token())
+    try:
+        print(propose(gh, args.app, args.commit, args.rollback, args.dry_run))
+    finally:
+        try:
+            gh.call("DELETE", "/installation/token")
+        except ProposeError as e:
+            print(f"propose: couldn't revoke the token; it ends within an hour ({e})", file=sys.stderr)
+
+
+def container_command(argv: list[str]) -> list[str]:
+    return ["podman", "run", "--rm", "-i", "--read-only", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "256m",
+            "--secret", f"{SECRET},uid=10001,mode=0400", "-e", "PROPOSE_IN_CONTAINER=1",
+            IMAGE, "python3", "-I", "-", *argv]
+
+
+def on_the_mac(argv: list[str]) -> int:
+    built = subprocess.run(["podman", "build", "-q", "-t", IMAGE, "-"],
+                           input=CONTAINERFILE, text=True, capture_output=True)
+    if built.returncode:
+        raise ProposeError(f"couldn't build the bot's image: {built.stderr.strip()[-400:]}")
+    # Its own source goes in on stdin, so nothing from the Mac is mounted.
+    return subprocess.run(container_command(argv), input=Path(__file__).read_bytes()).returncode
+
+
+def parse(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="propose", description="Open a release PR as the release bot.")
+    p.add_argument("app")
+    p.add_argument("--commit", help="full commit SHA (default: the newest that passed CI)")
+    p.add_argument("--rollback", action="store_true", help="go back to the older commit in --commit")
+    p.add_argument("--dry-run", action="store_true", help="only show what it would do")
+    args = p.parse_args(argv)
+    if not NAME.fullmatch(args.app):
+        p.error("not a valid app name")
+    if args.commit and not COMMIT.fullmatch(args.commit):
+        p.error("--commit needs a full commit SHA")
+    if args.rollback and not args.commit:
+        p.error("--rollback needs --commit")
+    return args
+
+
+def main() -> int:
+    args = parse(sys.argv[1:])
+    try:
+        if os.environ.get("PROPOSE_IN_CONTAINER") == "1":
+            in_container(args)
+            return 0
+        return on_the_mac(sys.argv[1:])
+    except ProposeError as e:
+        print(f"propose: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
