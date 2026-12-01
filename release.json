@@ -2,6 +2,6 @@
   "version": 1,
   "probe": "docker.io/curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93",
   "apps": {
-    "hello": "52b0cbb7202b7187fb69ad6dc3685a682b43083d"
+    "hello": "f7b56d5cdb935e3d1bc812302d5efe8a2606f75d"
   }
 }
