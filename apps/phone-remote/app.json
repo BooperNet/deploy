@@ -1,0 +1,11 @@
+{
+  "port": 8080,
+  "health": "/healthz",
+  "test_env": {
+    "PUBLIC_ORIGIN": "https://test.invalid",
+    "CF_ACCESS_TEAM_DOMAIN": "test.invalid",
+    "CF_ACCESS_AUD": "made-up-for-the-test",
+    "ALLOWED_EMAILS": "nobody@test.invalid",
+    "AGENT_TOKEN_SHA256": "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}
