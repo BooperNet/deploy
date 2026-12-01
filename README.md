@@ -16,7 +16,8 @@ private details. Compose files may only name Podman secrets, never hold values.
 | `bin/deploy` | The deployer |
 | `bin/propose` | The release bot, which opens release pull requests |
 
-An app has the same name as its repository. Each app has one container. The
+An app has the same name as its repository. The deployer starts one container
+for each app. Some need [more than that](#more-complex-apps). The
 release bot also needs to know which check the app's ruleset requires: see
 `CHECKS` in `bin/propose`.
 
@@ -88,6 +89,41 @@ deployer stops, because it couldn't roll back.
 Because of that, step 2 doesn't check the real secrets. If one is missing or
 wrong, the new container can fail in step 3, after the old one has stopped. Apps
 that need a database or another service to start aren't supported yet.
+
+### More complex apps
+
+`app.json` can also have these settings. workbench uses all of them:
+
+| Setting | What it does |
+| --- | --- |
+| `project` | The Compose project, if it isn't the app's name. If an app already runs under another name, **set this, or both versions will run** |
+| `containerfile` | Where the app's Containerfile is, if it isn't at the top |
+| `images` | More images to build from the same commit: a variable ending in `_IMAGE`, and a folder with a Containerfile. The compose file and the tool get the image IDs |
+| `live_check` | A command that must work inside the live container, besides the health check |
+| `tool` | A script in the app's repository that moves everything the deployer doesn't start itself |
+
+The tool runs **on the Mac**, as you, from the approved commit. Its steps are
+`<tool> release <step>`:
+
+1. `test`: tests the new images. If it fails, nothing is changed. It must not
+   use any secrets.
+2. `busy`: exits with code 3 if a deployment would interrupt something. Nothing
+   is changed, and you can run `deploy apply` again later. The deployer stops the
+   app and asks again, as it could have started something in the meantime.
+3. `backup`: saves a copy of its data. **The deployer never restores it**, as
+   that could undo newer approvals.
+4. `switch`: moves everything to the new images. The app stays stopped until
+   this is done, so it can't start anything that would be interrupted. For
+   workbench, this **restarts interactive sessions**.
+
+Then the new app starts. If it's healthy, the tool is installed as
+`bin/<tool's name>` next to `deploy`, and always uses the release's images. Use
+that one, not one from a checkout.
+
+If something fails after `switch` has started, the deployer stops the app, runs
+the earlier release's `switch`, and starts the earlier app. If it's interrupted
+(for example by a restart of the Mac), the app may be stopped, and some parts
+may have moved. Check `deploy status`, then use `deploy apply --retry`.
 
 ### Installing and updating it
 

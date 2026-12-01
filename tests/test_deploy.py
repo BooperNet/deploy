@@ -69,6 +69,31 @@ class Releases(unittest.TestCase):
             with self.assertRaisesRegex(deploy.DeployError, "bad test_env", msg=env):
                 self.load(app={**app, "test_env": env})
 
+    def test_optional_settings(self):
+        app, plain = {"port": 8000, "health": "/"}, self.load()["hello"]["key"]
+        good = {"project": "control", "containerfile": "control/Containerfile", "tool": "bin/wb",
+                "images": {"WB_GATEWAY_IMAGE": "gateway"}, "live_check": ["python3", "/app/bin/wb", "check"]}
+        for key, value in good.items():
+            self.assertNotEqual(self.load(app={**app, key: value})["hello"]["key"], plain, key)
+        bad = {"project": ["", "Control", "a/b", None, 1], "live_check": [[], "x", [1], [""], ["a\n"], None],
+               "containerfile": ["", "/x", "../x", "a/../x", "a//x", "a/", ".git/x", "a\n", None],
+               "tool": ["../wb", "bin/deploy", "propose", "/bin/wb", "", None],
+               "images": [[], None, {"PATH": "x"}, {"APP_IMAGE": "x"}, {"X_IMAGE": "../x"}, {"X_IMAGE": "."},
+                          {"x_IMAGE": "x"}, {"X_IMAGE": 1}]}
+        for key, values in bad.items():
+            for value in values:
+                with self.assertRaisesRegex(deploy.DeployError, f"bad {key}", msg=(key, value)):
+                    self.load(app={**app, key: value})
+
+    def test_projects_must_differ(self):
+        files = {"release.json": json.dumps({"version": 1, "probe": "c" + D, "apps": {"a": SHA, "b": SHA}}),
+                 "apps/a/app.json": json.dumps({"port": 1, "health": "/"}),
+                 "apps/b/app.json": json.dumps({"port": 1, "health": "/", "project": "a"}),
+                 "apps/a/compose.yaml": "", "apps/b/compose.yaml": ""}
+        with mock.patch.object(deploy, "show", lambda repo, commit, f: files[f]), \
+                self.assertRaisesRegex(deploy.DeployError, "same project"):
+            deploy.load_release(Path("x"), "main")
+
     def test_refused(self):
         ok = {"version": 1, "probe": "c" + D, "apps": {}}
         for release in ({**ok, "version": 2}, {**ok, "extra": 1}, {**ok, "probe": "curl:latest"}, {**ok, "apps": []},
@@ -107,14 +132,15 @@ class Deploying(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.started, self.bad, self.stored = [], set(), []
 
-        def start(spec, image):
+        def start(spec, images):
+            image = images["APP_IMAGE"]
             self.stored.append(deploy.load_state())
             self.started.append(image)
             if image in self.bad:
                 raise deploy.DeployError("not healthy")
 
         for name, value in (("HOME", Path(tmp.name)), ("start", start), ("log", lambda m: None),
-                            ("build", lambda spec: "img-" + spec["key"]), ("check_candidate", lambda s, i: None)):
+                            ("build", lambda spec: {"APP_IMAGE": "img-" + spec["key"]}), ("check_candidate", lambda s, i: None)):
             patch = mock.patch.object(deploy, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -184,7 +210,201 @@ class Deploying(unittest.TestCase):
             deploy.load_state()
 
 
+class ToolApps(unittest.TestCase):
+    """Apps with their own tool, like workbench. Records every step in order."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.did, self.fail, self.exists = [], {}, True
+        self.found = [{"Id": "C", "State": "running"}]
+
+        def step(name):
+            self.did.append(name)
+            error = self.fail.get(name)
+            if error:
+                # A list fails once per entry, None meaning it works.
+                if isinstance(error, list):
+                    error = error.pop(0) if error else None
+                if error:
+                    raise error
+
+        def podman(*cmd, **kw):
+            if cmd[1:3] == ("container", "exists"):
+                return SimpleNamespace(returncode=0 if self.exists else 1, stdout="")
+            step(f"{cmd[1]} {cmd[-1]}")
+            return SimpleNamespace(returncode=0, stdout="")
+
+        for name, value in (("HOME", Path(tmp.name)), ("log", lambda m: None), ("run", podman),
+                            ("build", lambda s: {"APP_IMAGE": "app-" + s["key"], "X_IMAGE": "x-" + s["key"]}),
+                            ("check_candidate", lambda s, i: step(f"candidate {i}")),
+                            ("containers", lambda s: self.found),
+                            ("tool", lambda s, images, what: step(f"{what} {images['X_IMAGE']}")),
+                            ("start", lambda s, images: step("up " + images["APP_IMAGE"])),
+                            ("install_tool", lambda s, images: step("install " + images["X_IMAGE"]))):
+            patch = mock.patch.object(deploy, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def go(self, key):
+        self.did.clear()
+        deploy.deploy_app(deploy.load_state(), {"name": "wb", "commit": key * 40, "key": key, "tool": "bin/wb"}, "r")
+
+    def fails(self, key, message):
+        with self.assertRaisesRegex(deploy.DeployError, message):
+            self.go(key)
+
+    def test_the_app_is_stopped_while_the_rest_moves(self):
+        self.go("a")
+        self.assertEqual(self.did, ["candidate app-a", "test x-a", "busy x-a", "stop C", "busy x-a",
+                                    "backup x-a", "switch x-a", "up app-a", "install x-a"])
+        self.assertEqual(deploy.load_state()["apps"]["wb"]["images"], {"APP_IMAGE": "app-a", "X_IMAGE": "x-a"})
+
+    def test_a_failed_test_changes_nothing(self):
+        self.fail = {"test x-a": deploy.DeployError("leak")}
+        self.fails("a", "leak")
+        self.assertEqual(self.did[-1], "test x-a")
+
+    def test_busy_changes_nothing_and_can_be_tried_again(self):
+        self.go("a")
+        self.fail = {"busy x-b": [deploy.Busy("run")]}
+        self.fails("b", "run")
+        self.assertEqual(self.did[-1], "busy x-b")
+        self.fail = {"busy x-b": [None, deploy.Busy("run")]}
+        self.fails("b", "run")
+        self.assertEqual(self.did[-3:], ["stop C", "busy x-b", "start C"])
+        state = deploy.load_state()
+        self.assertEqual((state["failed"], state["apps"]["wb"]["spec"]["key"]), ({}, "a"))
+
+    def test_failures_go_back_in_the_same_order(self):
+        self.go("a")
+        back = ["stop C", "switch x-a", "up app-a", "install x-a"]
+        for bad in ("switch x-b", "up app-b", "install x-b"):
+            self.fail = {bad: OSError("boom")}  # any error, not only ours
+            self.fails("b", "boom. Restored aaaa")
+            self.assertEqual(self.did[self.did.index(bad) + 1:], back)
+        # Before anything moved, only the app is started again.
+        for bad in ("backup x-b", "stop C"):
+            self.fail = {bad: [deploy.DeployError("boom")]}
+            self.fails("b", "Restored aaaa")
+            self.assertEqual(self.did[self.did.index(bad) + 1:], ["up app-a", "install x-a"])
+
+    def test_the_app_starts_even_if_the_rest_cant_go_back(self):
+        self.go("a")
+        self.fail = {"up app-b": deploy.DeployError("boom"), "switch x-a": deploy.DeployError("stuck")}
+        self.fails("b", "Restored aaaa.*NOT EVERYTHING: stuck")
+        self.assertEqual(self.did[-2:], ["up app-a", "install x-a"])
+
+    def test_first_release(self):
+        self.fail = {"backup x-a": deploy.DeployError("boom")}
+        self.fails("a", "Started the earlier container again$")
+        self.assertEqual(self.did[-1], "start C")
+        self.fail = {"switch x-a": deploy.DeployError("boom")}
+        self.fails("a", "other parts have moved")
+        self.fail, self.exists = {"up app-a": deploy.DeployError("boom")}, False
+        self.fails("a", "no earlier release")
+        self.exists, self.found = True, []
+        self.fail = {}
+        self.go("a")
+        self.assertNotIn("stop C", self.did)
+
+    def test_more_than_one_container_is_refused(self):
+        self.found = self.found * 2
+        self.fails("a", "found 2")
+        self.assertFalse([d for d in self.did if d.split()[0] in ("stop", "switch", "up")])
+
+
+class Tools(unittest.TestCase):
+    def test_exit_codes_and_the_installed_tool(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(deploy, "HOME", Path(tmp) / "it's here"), \
+                mock.patch.object(deploy, "log", lambda m: None):
+            spec = {"name": "app", "key": "k", "tool": "bin/wb"}
+            path = deploy.tool_path(spec)
+            path.parent.mkdir(parents=True)
+            path.write_text("import os, sys\nprint(os.environ.get('X_IMAGE'), os.environ.get('APP_IMAGE'), *sys.argv[1:])\n"
+                            "sys.exit(int(os.environ.get('CODE', 0)))\n")
+            images = {"APP_IMAGE": "app", "X_IMAGE": "x y"}
+            logged = []
+            with mock.patch.object(deploy, "log", logged.append):
+                deploy.tool(spec, images, "busy")
+            self.assertEqual(logged, ["app: busy: x y app release busy"])
+            for step, code, error in (("busy", "3", deploy.Busy), ("busy", "1", deploy.DeployError),
+                                      ("switch", "3", deploy.DeployError)):
+                with mock.patch.dict(deploy.os.environ, {"CODE": code}), self.assertRaises(deploy.DeployError) as e:
+                    deploy.tool(spec, images, step)
+                self.assertIs(type(e.exception), error)
+            deploy.install_tool(spec, images)
+            out = subprocess.run([str(deploy.HOME / "bin" / "wb"), "ls", "a b"], capture_output=True, text=True)
+            self.assertEqual(out.stdout, "x y None ls a b\n")
+
+
+class LiveChecks(unittest.TestCase):
+    def test_needed_to_be_live(self):
+        c = {"Id": "C", "Image": "i", "State": {"Running": True},
+             "NetworkSettings": {"Networks": {deploy.NETWORK: {"IPAddress": "10.0.0.2"}}}}
+        for code, want in ((0, True), (1, False), (None, False)):
+            def run(*cmd, code=code, **kw):
+                self.assertEqual(cmd, ("podman", "exec", "C", "x", "check"))
+                if code is None:
+                    raise deploy.DeployError("took too long")
+                return SimpleNamespace(returncode=code)
+            with mock.patch.object(deploy, "live_container", lambda s: c), mock.patch.object(deploy, "run", run), \
+                    mock.patch.object(deploy, "probe", lambda *a: True):
+                self.assertEqual(deploy.is_live({"name": "a", "live_check": ["x", "check"]}, "i"), want)
+                self.assertTrue(deploy.is_live({"name": "a"}, "i"))
+
+    def test_slow_commands_stop(self):
+        with self.assertRaisesRegex(deploy.DeployError, "too long"):
+            deploy.run(sys.executable, "-c", "import time; time.sleep(9)", timeout=0.2)
+
+
+class Records(unittest.TestCase):
+    def test_up_starts_old_and_new_records(self):
+        started = []
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(deploy, "HOME", Path(tmp)), \
+                mock.patch.object(deploy, "log", lambda m: None), \
+                mock.patch.object(deploy, "is_live", lambda s, i: False), \
+                mock.patch.object(deploy, "start", lambda s, i: started.append(i)):
+            spec = {"name": "a", "commit": SHA}
+            deploy.save_state({"failed": {}, "apps": {
+                "old": {"spec": spec, "image": "one"},  # from before "images"
+                "new": {"spec": spec, "image": "two", "images": {"APP_IMAGE": "two", "X_IMAGE": "x"}}}})
+            deploy.cmd_up(None)
+        self.assertEqual(started, [{"APP_IMAGE": "one"}, {"APP_IMAGE": "two", "X_IMAGE": "x"}])
+
+
 class Commits(unittest.TestCase):
+    def test_every_file_is_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "remote" / "app.git"
+
+            def git(*a):
+                return subprocess.run(["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=t@localhost", *a],
+                                      check=True, capture_output=True, text=True).stdout.strip()
+
+            def commit(**files):
+                for f, text in {"main/Containerfile": f"FROM x{D}", "extra/Containerfile": f"FROM x{D}",
+                                "bin/wb": "", **files}.items():
+                    path = src / f
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.unlink(missing_ok=True)
+                    path.symlink_to("x") if text is None else path.write_text(text)
+                git("add", "-A")
+                git("commit", "-q", "--allow-empty", "-m", "x")
+                return {"name": "app", "commit": git("rev-parse", "HEAD"), "containerfile": "main/Containerfile",
+                        "images": {"X_IMAGE": "extra"}, "tool": "bin/wb"}
+
+            src.mkdir(parents=True)
+            git("init", "-q", "-b", "main")
+            with mock.patch.object(deploy, "HOME", Path(tmp)), mock.patch.object(deploy, "GIT_BASE", f"{tmp}/remote"):
+                deploy.verify(commit())
+                for f in ("main/Containerfile", "extra/Containerfile"):
+                    with self.assertRaisesRegex(deploy.DeployError, f"{f}.*isn't pinned"):
+                        deploy.verify(commit(**{f: "FROM x:latest"}))
+                for f in ("main/Containerfile", "extra/Containerfile", "bin/wb"):
+                    with self.assertRaisesRegex(deploy.DeployError, f"{f} must be a regular file"):
+                        deploy.verify(commit(**{f: None}))
+
     def test_only_commits_on_the_apps_main(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "remote" / "hello.git"

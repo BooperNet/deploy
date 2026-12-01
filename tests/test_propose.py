@@ -184,7 +184,8 @@ class Running(unittest.TestCase):
 
 class RequiredChecks(unittest.TestCase):
     def test_each_app_needs_its_own_check(self):
-        for app, right, wrong in (("hello", "ci / result", "result"), ("phone-remote", "result", "ci / result")):
+        for app, right, wrong in (("hello", "ci / result", "result"), ("phone-remote", "result", "ci / result"),
+                                  ("workbench", "result", "ci / result")):
             for name, want in ((right, True), (wrong, False)):
                 gh, asked = mock.Mock(), []
                 gh.call.side_effect = lambda m, p, name=name: asked.append(p) or {"check_runs": [check(name=name)]}
@@ -194,7 +195,7 @@ class RequiredChecks(unittest.TestCase):
     def test_other_apps_are_refused(self):
         self.assertEqual(bot.parse(["phone-remote"]).app, "phone-remote")
         with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-            bot.parse(["workbench"])
+            bot.parse(["docs"])
         self.assertIn("no required check", err.getvalue())
 
 
