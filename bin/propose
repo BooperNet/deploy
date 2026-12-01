@@ -29,7 +29,9 @@ APP_ID = "6011276"  # boopernet-release
 INSTALLATION = "187927001"
 OWNER, DEPLOY = "BooperNet", "BooperNet/deploy"
 SECRET = "release_bot_key"
-CHECK, ACTIONS_APP = "ci / result", 15368  # the name alone could be faked
+# The check each app's ruleset requires. Other apps can't be proposed.
+CHECKS = {"hello": "ci / result", "phone-remote": "result"}
+ACTIONS_APP = 15368  # the name alone could be faked
 RECENT = 30  # how many commits to look through
 
 NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
@@ -101,9 +103,10 @@ def bot_token() -> str:
 # --- choosing a commit ----------------------------------------------------------
 
 def passed_ci(gh, repo: str, sha: str) -> bool:
-    query = urllib.parse.urlencode({"check_name": CHECK, "app_id": ACTIONS_APP, "filter": "latest", "per_page": 100})
+    check = CHECKS[repo.split("/")[1]]
+    query = urllib.parse.urlencode({"check_name": check, "app_id": ACTIONS_APP, "filter": "latest", "per_page": 100})
     runs = gh.call("GET", f"/repos/{repo}/commits/{sha}/check-runs?{query}")["check_runs"]
-    ours = [r for r in runs if r["name"] == CHECK and (r.get("app") or {}).get("id") == ACTIONS_APP]
+    ours = [r for r in runs if r["name"] == check and (r.get("app") or {}).get("id") == ACTIONS_APP]
     return bool(ours) and all(r["status"] == "completed" and r["conclusion"] == "success" for r in ours)
 
 
@@ -113,7 +116,7 @@ def newest_passing(gh, repo: str) -> tuple[str, int]:
     for skipped, c in enumerate(commits):
         if passed_ci(gh, repo, c["sha"]):
             return c["sha"], skipped
-    raise ProposeError(f"none of the last {RECENT} commits on {repo}'s main passed {CHECK!r}")
+    raise ProposeError(f"none of the last {RECENT} commits on {repo}'s main passed CI")
 
 
 def relation(gh, repo: str, base: str, head: str) -> str:
@@ -127,7 +130,7 @@ def choose(gh, name: str, current: str | None, commit: str | None, rollback: boo
         if relation(gh, repo, commit, "main") not in ("ahead", "identical"):
             raise ProposeError(f"{commit[:12]} isn't on {name}'s main")
         if not passed_ci(gh, repo, commit):
-            raise ProposeError(f"{commit[:12]} hasn't passed {CHECK!r}")
+            raise ProposeError(f"{commit[:12]} hasn't passed {CHECKS[name]!r}")
     else:
         commit, skipped = newest_passing(gh, repo)
     if commit == current:
@@ -154,7 +157,7 @@ def body(name: str, current: str | None, commit: str, rollback: bool, skipped: i
                    "Data isn't rolled back.")
     else:
         changes = f"[What changes: {current[:12]}...{commit[:12]}]({url}/compare/{current}...{commit})"
-    lines = [f"Proposes `{name}` at commit `{commit}`, which passed `{CHECK}`.", "", f"- {changes}"]
+    lines = [f"Proposes `{name}` at commit `{commit}`, which passed `{CHECKS[name]}`.", "", f"- {changes}"]
     if skipped:
         lines.append(f"- Leaves out {skipped} newer commit(s) that haven't passed CI.")
     lines += ["- Doesn't change any config. The config already on `main` is part of the release.", "",
@@ -246,6 +249,8 @@ def parse(argv: list[str]) -> argparse.Namespace:
     args = p.parse_args(argv)
     if not NAME.fullmatch(args.app):
         p.error("not a valid app name")
+    if args.app not in CHECKS:
+        p.error(f"no required check is set for {args.app}; add it to CHECKS")
     if args.commit and not COMMIT.fullmatch(args.commit):
         p.error("--commit needs a full commit SHA")
     if args.rollback and not args.commit:

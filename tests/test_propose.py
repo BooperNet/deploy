@@ -22,7 +22,7 @@ MAIN = [NEWEST, GOOD, LIVE, OLD]  # newest first; BRANCH isn't on main
 BASE = "f" * 40
 
 
-def check(conclusion="success", status="completed", app=bot.ACTIONS_APP, name=bot.CHECK):
+def check(conclusion="success", status="completed", app=bot.ACTIONS_APP, name=bot.CHECKS["hello"]):
     return {"name": name, "status": status, "conclusion": conclusion, "app": {"id": app}}
 
 
@@ -180,6 +180,22 @@ class Running(unittest.TestCase):
         self.assertNotIn("-v", cmd)
         self.assertEqual([cmd[i + 1].split(",")[0] for i, a in enumerate(cmd) if a == "--secret"], [bot.SECRET])
         self.assertRegex(bot.CONTAINERFILE, r"\AFROM \S+@sha256:[0-9a-f]{64}\n")
+
+
+class RequiredChecks(unittest.TestCase):
+    def test_each_app_needs_its_own_check(self):
+        for app, right, wrong in (("hello", "ci / result", "result"), ("phone-remote", "result", "ci / result")):
+            for name, want in ((right, True), (wrong, False)):
+                gh, asked = mock.Mock(), []
+                gh.call.side_effect = lambda m, p, name=name: asked.append(p) or {"check_runs": [check(name=name)]}
+                self.assertEqual(bot.passed_ci(gh, f"BooperNet/{app}", GOOD), want, (app, name))
+                self.assertIn("check_name=" + right.replace(" / ", "+%2F+") + "&", asked[0])
+
+    def test_other_apps_are_refused(self):
+        self.assertEqual(bot.parse(["phone-remote"]).app, "phone-remote")
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            bot.parse(["workbench"])
+        self.assertIn("no required check", err.getvalue())
 
 
 if __name__ == "__main__":

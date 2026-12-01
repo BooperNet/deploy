@@ -12,11 +12,13 @@ private details. Compose files may only name Podman secrets, never hold values.
 | --- | --- |
 | `release.json` | The exact commit of each app, and the image used for health checks |
 | `apps/<name>/compose.yaml` | How the app runs. It must use `${APP_IMAGE}`. |
-| `apps/<name>/app.json` | The port and path that must answer 200 |
+| `apps/<name>/app.json` | The port and path that must answer 200, and any made-up settings the app needs to start in its test (`test_env`) |
 | `bin/deploy` | The deployer |
 | `bin/propose` | The release bot, which opens release pull requests |
 
-An app has the same name as its repository. Each app has one container.
+An app has the same name as its repository. Each app has one container. The
+release bot also needs to know which check the app's ruleset requires: see
+`CHECKS` in `bin/propose`.
 
 ## Approving a release
 
@@ -44,8 +46,8 @@ propose hello --commit SHA --rollback   # go back to an older one
 ```
 
 It opens a pull request that changes one app's commit in `release.json`. The
-commit must be on the app's `main` and have passed `ci / result` from GitHub
-Actions. It never goes back to an older commit without `--rollback`. It looks
+commit must be on the app's `main` and have passed the app's required check from
+GitHub Actions. It never goes back to an older commit without `--rollback`. It looks
 for the newest passing commit among the latest 30.
 
 It uses the GitHub App `boopernet-release`, which can only write to this
@@ -72,7 +74,8 @@ For each app that changed, `deploy apply`:
 1. Checks the commit again, then builds it from its own clean copy, without
    secrets or cached layers.
 2. Starts the new image on an isolated network with no way out, and checks its
-   health. If that fails, the live container isn't touched.
+   health. It gets `test_env` from `app.json`, but never the app's real secrets,
+   volumes or ports. **`test_env` is public, so only use made-up values.** If that fails, the live container isn't touched.
 3. Starts that exact image by its ID, then checks that container. If that fails,
    it restores the earlier image and config. The first release of an app has
    nothing to restore.
@@ -82,8 +85,9 @@ one, or you use `--retry`. State is kept in
 `~/.local/share/boopernet-deploy/state.json`. If that file is broken, the
 deployer stops, because it couldn't roll back.
 
-Apps that need secrets or a database to start aren't supported yet, because the
-health check in step 2 runs without them.
+Because of that, step 2 doesn't check the real secrets. If one is missing or
+wrong, the new container can fail in step 3, after the old one has stopped. Apps
+that need a database or another service to start aren't supported yet.
 
 ### Installing and updating it
 
