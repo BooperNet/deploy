@@ -1,0 +1,47 @@
+# Deployed by bin/deploy, which sets APP_IMAGE to the tested image's ID.
+services:
+  control:
+    image: ${APP_IMAGE:?set by bin/deploy}
+    pull_policy: never
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PUBLIC_ORIGIN: https://control.boopernet.dev
+      CF_ACCESS_TEAM_DOMAIN: boopernet-auth.cloudflareaccess.com
+      CF_ACCESS_AUD_FILE: /run/secrets/phone_remote_access_aud
+      ALLOWED_EMAILS_FILE: /run/secrets/phone_remote_allowed_emails
+      AGENT_TOKEN_SHA256_FILE: /run/secrets/phone_remote_agent_token_sha256
+    secrets:
+      - phone_remote_access_aud
+      - phone_remote_allowed_emails
+      - phone_remote_agent_token_sha256
+    # Agent endpoint: reachable only from the Mac's loopback interface.
+    # The browser endpoint (8080) is not published; the Tunnel reaches it
+    # as http://control:8080 on the shared network.
+    ports:
+      - "127.0.0.1:8765:8765"
+    networks:
+      tunnel:
+        aliases:
+          - control
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+    restart: unless-stopped
+
+networks:
+  tunnel:
+    external: true
+    name: ${TUNNEL_NETWORK:-boopernet-tunnel}
+
+secrets:
+  phone_remote_access_aud:
+    external: true
+  phone_remote_allowed_emails:
+    external: true
+  phone_remote_agent_token_sha256:
+    external: true
