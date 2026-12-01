@@ -14,21 +14,48 @@ private details. Compose files may only name Podman secrets, never hold values.
 | `apps/<name>/compose.yaml` | How the app runs. It must use `${APP_IMAGE}`. |
 | `apps/<name>/app.json` | The port and path that must answer 200 |
 | `bin/deploy` | The deployer |
+| `bin/propose` | The release bot, which opens release pull requests |
 
 An app has the same name as its repository. Each app has one container.
 
 ## Approving a release
 
-1. Change a commit in `release.json` or a file in `apps/` in a pull request.
+1. Open a pull request. For a new commit, use [`propose`](#the-release-bot).
+   Change files in `apps/` in a pull request of their own.
 2. The `result` check confirms that each commit is on its app's `main` and that
    all its outside images are pinned by digest. The run's summary links to the
    changes, and says if a release goes back to an older commit. It uses the
    deployer on `main`, so a pull request can't change how it's checked.
-3. Review those changes **and any changes to `apps/`**, then merge. Later
-   commits in the app aren't included.
+3. Review those changes **and any changes to `apps/`**, then approve and merge.
+   Later commits in the app aren't included. GitHub doesn't let you approve your
+   own pull requests, so use the release bot where you can.
 
-To roll back, approve a release with the older commit. **Data isn't rolled
+To roll back, use `propose` with `--rollback`, then approve and deploy that
+release. **Data isn't rolled
 back.**
+
+## The release bot
+
+```sh
+propose hello --dry-run                 # show what it would propose
+propose hello                           # the newest commit on main that passed CI
+propose hello --commit SHA              # a specific commit
+propose hello --commit SHA --rollback   # go back to an older one
+```
+
+It opens a pull request that changes one app's commit in `release.json`. The
+commit must be on the app's `main` and have passed `ci / result` from GitHub
+Actions. It never goes back to an older commit without `--rollback`. It looks
+for the newest passing commit among the latest 30.
+
+It uses the GitHub App `boopernet-release`, which can only write to this
+repository. **Never let this App bypass a ruleset.** It must not be able to
+approve or merge releases. The pull request leaves out commit messages, because
+agents can write those.
+
+Its key is the Podman secret `release_bot_key`. The script only mounts it in a
+temporary, locked-down container, with no files from the Mac. There, it creates
+a token that only works for this repository, and revokes it at the end.
 
 ## The deployer
 
@@ -60,19 +87,21 @@ health check in step 2 runs without them.
 
 ### Installing and updating it
 
-Always run an installed copy from an approved commit, never one from a checkout.
-Review the changes to `bin/deploy` first, then:
+This also installs the release bot. Always run installed copies from an approved
+commit, never ones from a checkout. Review the changes to `bin/` first, then:
 
 ```sh
 commit=<full SHA on main>
 home=~/.local/share/boopernet-deploy
 mkdir -p -m 700 "$home/bin"
 git fetch origin main && git merge-base --is-ancestor "$commit" origin/main &&
-  git show "$commit:bin/deploy" > "$home/bin/deploy.new" &&
-  chmod 755 "$home/bin/deploy.new" && mv "$home/bin/deploy.new" "$home/bin/deploy"
+  for f in deploy propose; do
+    git show "$commit:bin/$f" > "$home/bin/$f.new" &&
+      chmod 755 "$home/bin/$f.new" && mv "$home/bin/$f.new" "$home/bin/$f" || break
+  done
 ```
 
-It doesn't update itself.
+They don't update themselves.
 
 ## Tests
 
