@@ -34,6 +34,8 @@ NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 PINNED = re.compile(r"[a-z0-9][a-z0-9./_:-]*@sha256:[0-9a-f]{64}")
 HEALTH = re.compile(r"/[A-Za-z0-9/_.-]*")
+ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+ENV_VALUE = re.compile(r"[ -~]{1,200}")  # one line of plain text
 HARDENING = ["--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL",
              "--security-opt", "no-new-privileges", "--pids-limit", "512"]
 
@@ -83,12 +85,12 @@ def _unique(pairs):
     return d
 
 
-def parse(text: str, what: str, keys: set[str]) -> dict:
+def parse(text: str, what: str, keys: set[str], optional: frozenset[str] = frozenset()) -> dict:
     try:
         doc = json.loads(text, object_pairs_hook=_unique)
     except ValueError as e:
         raise DeployError(f"{what} is not valid JSON: {e}") from None
-    if not isinstance(doc, dict) or set(doc) != keys:
+    if not isinstance(doc, dict) or set(doc) - optional != keys:
         raise DeployError(f"{what} must have exactly these keys: {', '.join(sorted(keys))}")
     return doc
 
@@ -105,11 +107,16 @@ def load_release(repo: Path, commit: str) -> dict[str, dict]:
         # An app's repository has the same name as the app.
         if not NAME.fullmatch(name) or not isinstance(sha, str) or not COMMIT.fullmatch(sha):
             raise DeployError(f"release.json: {name!r} needs a valid name and a full commit SHA")
-        app = parse(show(repo, commit, f"apps/{name}/app.json"), f"{name}/app.json", {"port", "health"})
+        app = parse(show(repo, commit, f"apps/{name}/app.json"), f"{name}/app.json",
+                    {"port", "health"}, frozenset({"test_env"}))
         if type(app["port"]) is not int or not 0 < app["port"] < 65536:
             raise DeployError(f"{name}: bad port")
         if not isinstance(app["health"], str) or not HEALTH.fullmatch(app["health"]):
             raise DeployError(f"{name}: bad health path")
+        if "test_env" in app and not (isinstance(app["test_env"], dict) and all(
+                ENV_NAME.fullmatch(k) and isinstance(v, str) and ENV_VALUE.fullmatch(v)
+                for k, v in app["test_env"].items())):
+            raise DeployError(f"{name}: bad test_env")
         spec = {"name": name, "commit": sha, "probe": doc["probe"], **app,
                 "compose": show(repo, commit, f"apps/{name}/compose.yaml")}
         spec["key"] = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
@@ -183,14 +190,19 @@ def probe(spec: dict, network: str, host: str) -> bool:
 
 
 def check_candidate(spec: dict, image: str) -> None:
-    """Start the image on its own network, with no way out and no live traffic."""
+    """Start the image on its own network, with no way out and no live traffic.
+
+    It never gets the app's compose file, so no secrets, volumes or ports. What
+    it needs to start is in test_env, which is public and only used here.
+    """
+    env = [arg for k, v in spec.get("test_env", {}).items() for arg in ("-e", f"{k}={v}")]
     name = f"release-candidate-{PROJECT_PREFIX}{spec['name']}"
     run("podman", "rm", "-f", "--ignore", name)
     run("podman", "network", "rm", "-f", name, check=False)
     run("podman", "network", "create", "--internal", name)
     try:
         run("podman", "run", "-d", "--name", name, "--network", f"{name}:alias=candidate",
-            *HARDENING, "--memory", "1g", image)
+            *HARDENING, "--memory", "1g", *env, image)
         for _ in range(TRIES):
             if probe(spec, name, "candidate"):
                 return
