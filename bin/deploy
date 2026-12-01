@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Deploy approved releases on this Mac. See README.md.
+
+Reads release.json and apps/ from the deploy repository's main, where merging
+a PR approves a release. Keeps its state in $DEPLOY_HOME. Run an installed copy
+of this file, never one from a checkout that could hold unapproved changes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path(os.environ.get("DEPLOY_HOME", Path.home() / ".local/share/boopernet-deploy"))
+# The next three are only changed by tests.
+GIT_BASE = os.environ.get("DEPLOY_GIT_BASE", "https://github.com/BooperNet")
+NETWORK = os.environ.get("DEPLOY_NETWORK", "boopernet-tunnel")
+PROJECT_PREFIX = os.environ.get("DEPLOY_PROJECT_PREFIX", "")
+TRIES = int(os.environ.get("DEPLOY_HEALTH_TRIES", "30"))
+
+NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+PINNED = re.compile(r"[a-z0-9][a-z0-9./_:-]*@sha256:[0-9a-f]{64}")
+HEALTH = re.compile(r"/[A-Za-z0-9/_.-]*")
+HARDENING = ["--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL",
+             "--security-opt", "no-new-privileges", "--pids-limit", "512"]
+
+
+class DeployError(Exception):
+    pass
+
+
+def log(msg: str) -> None:
+    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}", flush=True)
+
+
+def run(*cmd: str, check: bool = True, env: dict | None = None, text: bool = True):
+    proc = subprocess.run(cmd, capture_output=True, text=text, env={**os.environ, **(env or {})})
+    if check and proc.returncode:
+        err = proc.stderr if text else proc.stderr.decode(errors="replace")
+        raise DeployError(f"{' '.join(cmd[:3])} failed: {err.strip()[-600:]}")
+    return proc
+
+
+# --- reading approved content ---------------------------------------------------
+
+def git(repo: Path, *args: str, check: bool = True, text: bool = True):
+    # No login and no user config: these repositories are public.
+    return run("git", "-C", str(repo), *args, check=check, text=text, env={
+        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"})
+
+
+def fetch(name: str) -> Path:
+    """Our own bare copy of a repository's main, never a working checkout."""
+    repo = HOME / "repos" / f"{name}.git"
+    if not repo.exists():
+        repo.mkdir(parents=True)
+        git(repo, "init", "-q", "--bare")
+    git(repo, "fetch", "-q", "--no-tags", f"{GIT_BASE}/{name}.git", "+refs/heads/main:refs/heads/main")
+    return repo
+
+
+def show(repo: Path, commit: str, path: str) -> str:
+    return git(repo, "show", f"{commit}:{path}").stdout
+
+
+def _unique(pairs):
+    d = dict(pairs)
+    if len(d) != len(pairs):
+        raise DeployError("duplicate keys in JSON")
+    return d
+
+
+def parse(text: str, what: str, keys: set[str]) -> dict:
+    try:
+        doc = json.loads(text, object_pairs_hook=_unique)
+    except ValueError as e:
+        raise DeployError(f"{what} is not valid JSON: {e}") from None
+    if not isinstance(doc, dict) or set(doc) != keys:
+        raise DeployError(f"{what} must have exactly these keys: {', '.join(sorted(keys))}")
+    return doc
+
+
+def load_release(repo: Path, commit: str) -> dict[str, dict]:
+    """App name -> everything that decides what is deployed."""
+    doc = parse(show(repo, commit, "release.json"), "release.json", {"version", "probe", "apps"})
+    if doc["version"] != 1 or not isinstance(doc["apps"], dict):
+        raise DeployError("release.json: unknown format")
+    if not isinstance(doc["probe"], str) or not PINNED.fullmatch(doc["probe"]):
+        raise DeployError("release.json: probe must be an image pinned by digest")
+    apps = {}
+    for name, sha in doc["apps"].items():
+        # An app's repository has the same name as the app.
+        if not NAME.fullmatch(name) or not isinstance(sha, str) or not COMMIT.fullmatch(sha):
+            raise DeployError(f"release.json: {name!r} needs a valid name and a full commit SHA")
+        app = parse(show(repo, commit, f"apps/{name}/app.json"), f"{name}/app.json", {"port", "health"})
+        if type(app["port"]) is not int or not 0 < app["port"] < 65536:
+            raise DeployError(f"{name}: bad port")
+        if not isinstance(app["health"], str) or not HEALTH.fullmatch(app["health"]):
+            raise DeployError(f"{name}: bad health path")
+        spec = {"name": name, "commit": sha, "probe": doc["probe"], **app,
+                "compose": show(repo, commit, f"apps/{name}/compose.yaml")}
+        spec["key"] = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
+        apps[name] = spec
+    return apps
+
+
+# --- building -------------------------------------------------------------------
+
+def check_containerfile(text: str) -> None:
+    """Every outside image must be pinned by digest. Anything unclear is refused."""
+    if "\\\n" in text and re.search(r"(?im)^\s*FROM\b[^\n]*\\$", text):
+        raise DeployError("Containerfile: FROM must be on one line")
+    stages: set[str] = set()
+    count = 0
+    for line in text.splitlines():
+        if re.match(r"\s*FROM\b", line, re.I):
+            m = re.fullmatch(r"\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+([A-Za-z0-9_.-]+))?\s*", line, re.I)
+            if not m:
+                raise DeployError(f"Containerfile: can't read {line.strip()!r}")
+            image, stage = m.groups()
+            if image.lower() not in stages and image != "scratch" and not PINNED.fullmatch(image):
+                raise DeployError(f"Containerfile: {image} isn't pinned by digest")
+            stages.add(str(count))
+            count += 1
+            if stage:
+                stages.add(stage.lower())
+        elif not line.lstrip().startswith("#"):
+            for src in re.findall(r"\bfrom=([^\s,]+)", line, re.I):
+                src = src.strip("\"'")
+                if src.lower() not in stages and not PINNED.fullmatch(src):
+                    raise DeployError(f"Containerfile: from={src} isn't a stage or pinned by digest")
+    if not count:
+        raise DeployError("Containerfile: no FROM")
+
+
+def verify(spec: dict) -> Path:
+    """Check an app's commit. Also run by CI, before a release is approved."""
+    name, sha = spec["name"], spec["commit"]
+    repo = fetch(name)
+    if git(repo, "merge-base", "--is-ancestor", sha, "refs/heads/main", check=False).returncode:
+        raise DeployError(f"{name}: {sha[:12]} isn't on {name}'s main")
+    entry = git(repo, "ls-tree", sha, "Containerfile").stdout.split()
+    if not entry or entry[0] not in ("100644", "100755"):
+        raise DeployError(f"{name}: Containerfile must be a regular file")
+    check_containerfile(show(repo, sha, "Containerfile"))
+    return repo
+
+
+def build(spec: dict) -> str:
+    name, sha = spec["name"], spec["commit"]
+    repo = verify(spec)
+    tag = f"localhost/boopernet-release/{name}:{spec['key']}"  # so pruning keeps it
+    with tempfile.TemporaryDirectory(prefix="build-", dir=HOME) as tmp:
+        tar = git(repo, "archive", "--format=tar", sha, text=False).stdout
+        with tarfile.open(fileobj=io.BytesIO(tar)) as t:
+            t.extractall(tmp, filter="data")
+        log(f"{name}: building {sha[:12]}")
+        run("podman", "build", "-q", "--no-cache", "--pull=missing", "-t", tag,
+            "-f", f"{tmp}/Containerfile", tmp)
+    return run("podman", "image", "inspect", tag, "--format", "{{.Id}}").stdout.strip()
+
+
+# --- health ---------------------------------------------------------------------
+
+def probe(spec: dict, network: str, host: str) -> bool:
+    out = run("podman", "run", "--rm", "--network", network, *HARDENING, spec["probe"],
+              "-s", "-o", "/dev/null", "-m", "3", "-w", "%{http_code}",
+              f"http://{host}:{spec['port']}{spec['health']}", check=False)
+    return out.stdout.strip() == "200"
+
+
+def check_candidate(spec: dict, image: str) -> None:
+    """Start the image on its own network, with no way out and no live traffic."""
+    name = f"release-candidate-{PROJECT_PREFIX}{spec['name']}"
+    run("podman", "rm", "-f", "--ignore", name)
+    run("podman", "network", "rm", "-f", name, check=False)
+    run("podman", "network", "create", "--internal", name)
+    try:
+        run("podman", "run", "-d", "--name", name, "--network", f"{name}:alias=candidate",
+            *HARDENING, "--memory", "1g", image)
+        for _ in range(TRIES):
+            if probe(spec, name, "candidate"):
+                return
+            time.sleep(1)
+        raise DeployError(f"{spec['name']}: the new image isn't healthy; nothing was changed")
+    finally:
+        run("podman", "rm", "-f", "--ignore", name, check=False)
+        run("podman", "network", "rm", "-f", name, check=False)
+
+
+def live_container(spec: dict) -> dict | None:
+    out = run("podman", "ps", "-a", "--format", "json", "--filter",
+              f"label=com.docker.compose.project={PROJECT_PREFIX}{spec['name']}").stdout
+    found = json.loads(out or "[]")
+    if len(found) != 1:
+        return None
+    return json.loads(run("podman", "inspect", found[0]["Id"]).stdout)[0]
+
+
+def is_live(spec: dict, image: str) -> bool:
+    """The one container of this app runs exactly this image, and answers.
+
+    It's asked by IP address: another container could have the same alias.
+    """
+    c = live_container(spec)
+    if not c or c["Image"] != image or not c["State"]["Running"]:
+        return False
+    ip = (c["NetworkSettings"]["Networks"].get(NETWORK) or {}).get("IPAddress")
+    return bool(ip) and probe(spec, NETWORK, ip)
+
+
+def start(spec: dict, image: str) -> None:
+    d = HOME / "config" / spec["name"] / spec["key"]
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "compose.yaml").write_text(spec["compose"])
+    run("podman", "compose", "-p", PROJECT_PREFIX + spec["name"], "-f", str(d / "compose.yaml"),
+        "up", "-d", env={"APP_IMAGE": image, "TUNNEL_NETWORK": NETWORK, "PODMAN_COMPOSE_WARNING_LOGS": "false"})
+    for _ in range(TRIES):
+        if is_live(spec, image):
+            return
+        time.sleep(1)
+    raise DeployError(f"{spec['name']}: not healthy after starting")
+
+
+# --- state ----------------------------------------------------------------------
+
+def load_state() -> dict:
+    path = HOME / "state.json"
+    # A broken file is an error: without it, we couldn't roll back.
+    return json.loads(path.read_text()) if path.exists() else {"apps": {}, "failed": {}}
+
+
+def save_state(state: dict) -> None:
+    tmp = HOME / "state.json.tmp"
+    with tmp.open("w") as f:
+        json.dump(state, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(HOME / "state.json")
+
+
+def deploy_app(state: dict, spec: dict, release: str) -> None:
+    name, old = spec["name"], state["apps"].get(spec["name"])
+    try:
+        image = build(spec)
+        check_candidate(spec, image)
+    except DeployError as e:
+        state["failed"][name] = {"key": spec["key"], "error": str(e)}
+        save_state(state)
+        raise
+    log(f"{name}: starting {image[:12]}")
+    # Saved first: if we're interrupted, this release isn't retried by itself.
+    state["failed"][name] = {"key": spec["key"], "error": "interrupted while starting"}
+    save_state(state)
+    try:
+        start(spec, image)
+    except DeployError as e:
+        state["failed"][name]["error"] = str(e)
+        save_state(state)
+        if not old:
+            raise DeployError(f"{e}. There is no earlier release to restore") from None
+        log(f"{name}: {e}; restoring {old['spec']['commit'][:12]}")
+        try:
+            start(old["spec"], old["image"])
+        except DeployError as e2:
+            raise DeployError(f"{e}. RESTORING FAILED TOO: {e2}") from None
+        raise DeployError(f"{e}. Restored {old['spec']['commit'][:12]} (data isn't rolled back)") from None
+    state["apps"][name] = {"spec": spec, "image": image, "release": release,
+                           "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    state["failed"].pop(name, None)
+    save_state(state)
+    log(f"{name}: {spec['commit'][:12]} is live")
+
+
+# --- commands -------------------------------------------------------------------
+
+def cmd_apply(args: argparse.Namespace) -> None:
+    repo = fetch("deploy")
+    release = git(repo, "rev-parse", "refs/heads/main").stdout.strip()
+    wanted, state, errors = load_release(repo, release), load_state(), []
+    for name, spec in wanted.items():
+        have, failed = state["apps"].get(name), state["failed"].get(name)
+        if failed and failed["key"] == spec["key"] and not args.retry:
+            errors.append(f"{name}: this release failed before ({failed['error']}); use --retry to try again")
+        elif have and have["spec"]["key"] == spec["key"]:
+            log(f"{name}: already on {spec['commit'][:12]}")
+            state["failed"].pop(name, None)  # an older failure: that release was replaced
+            save_state(state)
+        elif args.dry_run:
+            log(f"{name}: would deploy {spec['commit'][:12]} (now {have['spec']['commit'][:12] if have else 'none'})")
+        else:
+            try:
+                deploy_app(state, spec, release)
+            except DeployError as e:
+                errors.append(str(e))
+    for name in sorted(set(state["apps"]) - set(wanted)):
+        log(f"{name}: no longer in the release; left running, remove it by hand")
+    if errors:
+        raise DeployError("\n".join(errors))
+
+
+def cmd_up(args: argparse.Namespace) -> None:
+    """Start what is recorded as live: the same images, with nothing fetched or built."""
+    errors = []
+    for name, have in load_state()["apps"].items():
+        try:
+            if not is_live(have["spec"], have["image"]):
+                start(have["spec"], have["image"])
+            log(f"{name}: {have['spec']['commit'][:12]} is live")
+        except DeployError as e:
+            errors.append(str(e))
+    if errors:
+        raise DeployError("\n".join(errors))
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    state = load_state()
+    for name, have in state["apps"].items():
+        ok = "healthy" if is_live(have["spec"], have["image"]) else "NOT RUNNING AS RECORDED"
+        print(f"{name}: {have['spec']['commit'][:12]} since {have['at']}, image {have['image'][:12]}, {ok}")
+    for name, f in state["failed"].items():
+        print(f"{name}: FAILED: {f['error']}")
+    if not state["apps"] and not state["failed"]:
+        print("nothing has been deployed")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(required=True)
+    s = sub.add_parser("apply", help="deploy the approved release")
+    s.add_argument("--dry-run", action="store_true", help="only show what would change")
+    s.add_argument("--retry", action="store_true", help="also try a release that failed before")
+    s.set_defaults(func=cmd_apply)
+    sub.add_parser("up", help="start what is recorded, without fetching or building").set_defaults(func=cmd_up)
+    sub.add_parser("status", help="show what is live").set_defaults(func=cmd_status)
+    args = p.parse_args()
+    HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (HOME / "lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.exit("deploy: already running")
+        try:
+            args.func(args)
+        except DeployError as e:
+            sys.exit(f"deploy: {e}")
+
+
+if __name__ == "__main__":
+    main()

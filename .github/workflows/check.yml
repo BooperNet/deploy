@@ -1,0 +1,107 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  # Checks the release with the deployer that is already on main. A PR's own
+  # code never runs here, so a PR can't change how it's checked.
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check commits and show what changes
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          trusted=$(mktemp -d)
+          git show origin/main:bin/deploy > "$trusted/deploy"
+          cat > "$trusted/check.py" <<'PY'
+          import importlib.machinery, importlib.util, os, subprocess, sys
+          from pathlib import Path
+          sys.dont_write_bytecode = True
+          here = Path(__file__).parent
+          loader = importlib.machinery.SourceFileLoader("deploy", str(here / "deploy"))
+          deploy = importlib.util.module_from_spec(importlib.util.spec_from_loader("deploy", loader))
+          loader.exec_module(deploy)
+          deploy.HOME = here / "home"
+          repo, head = Path.cwd(), os.environ["HEAD_SHA"]
+          before = os.environ.get("BEFORE") or "origin/main"
+          try:
+              new = deploy.load_release(repo, head)
+              for spec in new.values():
+                  deploy.verify(spec)
+          except deploy.DeployError as e:
+              sys.exit(f"Not a valid release: {e}")
+          try:
+              old = deploy.load_release(repo, before)
+          except deploy.DeployError:
+              old = {}
+          lines = ["### Release", ""]
+          for name in sorted({*old, *new}):
+              o, n = old.get(name), new.get(name)
+              url = f"https://github.com/BooperNet/{name}"
+              if not n:
+                  lines.append(f"- **{name}**: removed from the release (it keeps running)")
+              elif not o:
+                  lines.append(f"- **{name}**: new, at [{n['commit'][:12]}]({url}/commits/{n['commit']})")
+              elif o["key"] != n["key"]:
+                  what = "only its config changes"
+                  if o["commit"] != n["commit"]:
+                      what = f"[{o['commit'][:12]}...{n['commit'][:12]}]({url}/compare/{o['commit']}...{n['commit']})"
+                      newer = deploy.git(deploy.HOME / "repos" / f"{name}.git", "merge-base", "--is-ancestor",
+                                         o["commit"], n["commit"], check=False).returncode == 0
+                      what += "" if newer else " **(goes back to an older commit)**"
+                  lines.append(f"- **{name}**: {what}")
+          if len(lines) == 2:
+              lines.append("No app changes.")
+          print("\n".join(lines))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+          python3 -I "$trusted/check.py"
+
+  # The PR's own tests, only in a container.
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: |
+          podman build -q -t tests - <<'IMAGE'
+          FROM docker.io/library/python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
+          RUN apk add --no-cache git
+          IMAGE
+          podman run --rm --network none --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt no-new-privileges \
+            -v "$PWD:/src:ro" -w /src tests python3 -B -m unittest discover -s tests -v
+
+  # The only required check. GitHub counts a skipped job as passing, so this
+  # one always runs, and needs every other job to succeed.
+  result:
+    if: always()
+    needs: [release, tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'length > 0 and all(.[]; . == "success")' <<<"$RESULTS"

@@ -1,0 +1,20 @@
+# Deployed by bin/deploy, which sets APP_IMAGE to the tested image's ID.
+services:
+  hello:
+    image: ${APP_IMAGE:?set by bin/deploy}
+    pull_policy: never
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    networks:
+      tunnel:
+        aliases:
+          - hello
+
+networks:
+  tunnel:
+    external: true
+    name: ${TUNNEL_NETWORK:-boopernet-tunnel}
