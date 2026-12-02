@@ -35,6 +35,8 @@ services:
       GITHUB_APP_KEY_FILE: /run/secrets/wb_github_app_key
       # The merge bot's own App. It's off unless config.json lists repositories.
       MERGE_APP_KEY_FILE: /run/secrets/merge_bot_key
+      # The Dependabot merge bot's own App. Off unless config.json lists repositories for it.
+      DEPS_APP_KEY_FILE: /run/secrets/deps_bot_key
       GITHUB_CLIENT_ID: Iv23liKB6aig4hdNmera
       GITHUB_CLIENT_SECRET_FILE: /run/secrets/wb_github_client_secret
       GITHUB_ALLOWED_LOGIN: bjornarfl
@@ -44,6 +46,7 @@ services:
       - wb_github_app_key
       - wb_github_client_secret
       - merge_bot_key
+      - deps_bot_key
     volumes:
       # Rootless socket of the machine's user (uid 501, same as the Mac user).
       - /run/user/501/podman/podman.sock:/run/podman/podman.sock
@@ -76,4 +79,6 @@ secrets:
   wb_github_client_secret:
     external: true
   merge_bot_key:
+    external: true
+  deps_bot_key:
     external: true
