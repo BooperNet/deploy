@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -35,6 +36,9 @@ COMMIT = re.compile(r"[0-9a-f]{40}")
 PINNED = re.compile(r"[a-z0-9][a-z0-9./_:-]*@sha256:[0-9a-f]{64}")
 HEALTH = re.compile(r"/[A-Za-z0-9/_.-]*")
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+IMAGE_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,50}_IMAGE")
+# No part can start with a dot, so this can't leave the repository.
+REPO_PATH = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*")
 ENV_VALUE = re.compile(r"[ -~]{1,200}")  # one line of plain text
 HARDENING = ["--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL",
              "--security-opt", "no-new-privileges", "--pids-limit", "512"]
@@ -44,12 +48,19 @@ class DeployError(Exception):
     pass
 
 
+class Busy(DeployError):
+    """Something is running that a deployment would interrupt."""
+
+
 def log(msg: str) -> None:
     print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}", flush=True)
 
 
-def run(*cmd: str, check: bool = True, env: dict | None = None, text: bool = True):
-    proc = subprocess.run(cmd, capture_output=True, text=text, env={**os.environ, **(env or {})})
+def run(*cmd: str, check: bool = True, env: dict | None = None, text: bool = True, timeout: float | None = None):
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=text, env={**os.environ, **(env or {})}, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise DeployError(f"{' '.join(cmd[:3])} took too long") from None
     if check and proc.returncode:
         err = proc.stderr if text else proc.stderr.decode(errors="replace")
         raise DeployError(f"{' '.join(cmd[:3])} failed: {err.strip()[-600:]}")
@@ -95,6 +106,35 @@ def parse(text: str, what: str, keys: set[str], optional: frozenset[str] = froze
     return doc
 
 
+def _is_map(value, key: re.Pattern, val: re.Pattern) -> bool:
+    return isinstance(value, dict) and all(
+        key.fullmatch(k) and isinstance(v, str) and val.fullmatch(v) for k, v in value.items())
+
+
+# What else app.json can have. See "More complex apps" in README.md.
+OPTIONAL = {
+    "test_env": lambda v: _is_map(v, ENV_NAME, ENV_VALUE),
+    "project": lambda v: isinstance(v, str) and NAME.fullmatch(v),
+    "containerfile": lambda v: isinstance(v, str) and REPO_PATH.fullmatch(v),
+    "images": lambda v: _is_map(v, IMAGE_NAME, REPO_PATH) and "APP_IMAGE" not in v,
+    "tool": lambda v: (isinstance(v, str) and REPO_PATH.fullmatch(v)
+                       and Path(v).name not in ("deploy", "propose")),
+    "live_check": lambda v: (isinstance(v, list) and v
+                             and all(isinstance(x, str) and ENV_VALUE.fullmatch(x) for x in v)),
+}
+
+
+def project(spec: dict) -> str:
+    """The Compose project. Set it if the app already runs under another name."""
+    return PROJECT_PREFIX + spec.get("project", spec["name"])
+
+
+def containerfiles(spec: dict) -> dict[str, tuple[str, str]]:
+    """Image variable -> its Containerfile and build folder."""
+    return {"APP_IMAGE": (spec.get("containerfile", "Containerfile"), "."),
+            **{k: (f"{d}/Containerfile", d) for k, d in spec.get("images", {}).items()}}
+
+
 def load_release(repo: Path, commit: str) -> dict[str, dict]:
     """App name -> everything that decides what is deployed."""
     doc = parse(show(repo, commit, "release.json"), "release.json", {"version", "probe", "apps"})
@@ -108,19 +148,21 @@ def load_release(repo: Path, commit: str) -> dict[str, dict]:
         if not NAME.fullmatch(name) or not isinstance(sha, str) or not COMMIT.fullmatch(sha):
             raise DeployError(f"release.json: {name!r} needs a valid name and a full commit SHA")
         app = parse(show(repo, commit, f"apps/{name}/app.json"), f"{name}/app.json",
-                    {"port", "health"}, frozenset({"test_env"}))
+                    {"port", "health"}, frozenset(OPTIONAL))
         if type(app["port"]) is not int or not 0 < app["port"] < 65536:
             raise DeployError(f"{name}: bad port")
         if not isinstance(app["health"], str) or not HEALTH.fullmatch(app["health"]):
             raise DeployError(f"{name}: bad health path")
-        if "test_env" in app and not (isinstance(app["test_env"], dict) and all(
-                ENV_NAME.fullmatch(k) and isinstance(v, str) and ENV_VALUE.fullmatch(v)
-                for k, v in app["test_env"].items())):
-            raise DeployError(f"{name}: bad test_env")
+        for key, ok in OPTIONAL.items():
+            if key in app and not ok(app[key]):
+                raise DeployError(f"{name}: bad {key}")
         spec = {"name": name, "commit": sha, "probe": doc["probe"], **app,
                 "compose": show(repo, commit, f"apps/{name}/compose.yaml")}
         spec["key"] = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
         apps[name] = spec
+    projects = [project(a) for a in apps.values()]
+    if len(set(projects)) != len(projects):
+        raise DeployError("two apps have the same project")
     return apps
 
 
@@ -159,25 +201,90 @@ def verify(spec: dict) -> Path:
     repo = fetch(name)
     if git(repo, "merge-base", "--is-ancestor", sha, "refs/heads/main", check=False).returncode:
         raise DeployError(f"{name}: {sha[:12]} isn't on {name}'s main")
-    entry = git(repo, "ls-tree", sha, "Containerfile").stdout.split()
-    if not entry or entry[0] not in ("100644", "100755"):
-        raise DeployError(f"{name}: Containerfile must be a regular file")
-    check_containerfile(show(repo, sha, "Containerfile"))
+    files = [f for f, _ in containerfiles(spec).values()]
+    for f in [*files, *([spec["tool"]] if "tool" in spec else [])]:
+        entry = git(repo, "ls-tree", sha, f).stdout.split()
+        if not entry or entry[0] not in ("100644", "100755"):
+            raise DeployError(f"{name}: {f} must be a regular file")
+    for f in files:
+        try:
+            check_containerfile(show(repo, sha, f))
+        except DeployError as e:
+            raise DeployError(f"{name}: {f}: {e}") from None
     return repo
 
 
-def build(spec: dict) -> str:
-    name, sha = spec["name"], spec["commit"]
+def build(spec: dict) -> dict[str, str]:
+    """Image variable -> image ID. Also saves the app's tool, if it has one."""
+    name, sha, images = spec["name"], spec["commit"], {}
     repo = verify(spec)
-    tag = f"localhost/boopernet-release/{name}:{spec['key']}"  # so pruning keeps it
     with tempfile.TemporaryDirectory(prefix="build-", dir=HOME) as tmp:
         tar = git(repo, "archive", "--format=tar", sha, text=False).stdout
         with tarfile.open(fileobj=io.BytesIO(tar)) as t:
             t.extractall(tmp, filter="data")
-        log(f"{name}: building {sha[:12]}")
-        run("podman", "build", "-q", "--no-cache", "--pull=missing", "-t", tag,
-            "-f", f"{tmp}/Containerfile", tmp)
-    return run("podman", "image", "inspect", tag, "--format", "{{.Id}}").stdout.strip()
+        for variable, (file, folder) in containerfiles(spec).items():
+            suffix = "" if variable == "APP_IMAGE" else "-" + variable.lower().replace("_", "-")
+            tag = f"localhost/boopernet-release/{name}{suffix}:{spec['key']}"  # so pruning keeps it
+            log(f"{name}: building {file} at {sha[:12]}")
+            run("podman", "build", "-q", "--no-cache", "--pull=missing", "-t", tag,
+                "-f", f"{tmp}/{file}", f"{tmp}/{folder}")
+            images[variable] = run("podman", "image", "inspect", tag, "--format", "{{.Id}}").stdout.strip()
+    if "tool" in spec:
+        path = tool_path(spec)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(show(repo, sha, spec["tool"]))
+    return images
+
+
+# --- an app's own tool ------------------------------------------------------------
+
+def tool_path(spec: dict) -> Path:
+    return HOME / "tools" / spec["name"] / spec["key"] / Path(spec["tool"]).name
+
+
+def tool(spec: dict, images: dict, step: str) -> None:
+    """Run one release step of the app's tool, from the same commit as its images."""
+    proc = run(sys.executable, "-I", str(tool_path(spec)), "release", step, check=False, env=images, timeout=900)
+    out = proc.stdout.strip()
+    if proc.returncode == 3 and step == "busy":
+        raise Busy(f"{spec['name']}: {out[-600:]}. Nothing was changed; try again when it's done")
+    if proc.returncode:
+        raise DeployError(f"{spec['name']}: {step} failed: {proc.stderr.strip()[-600:] or out[-600:]}")
+    for line in out.splitlines():
+        log(f"{spec['name']}: {step}: {line}")
+
+
+def install_tool(spec: dict, images: dict) -> None:
+    """Make the tool available as bin/<name>, always with the release's images."""
+    path = HOME / "bin" / Path(spec["tool"]).name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".new")
+    tmp.write_text("#!/bin/sh\n# Written by deploy for each release. Don't edit it.\n"
+                   + "".join(f"export {k}={shlex.quote(v)}\n" for k, v in images.items() if k != "APP_IMAGE")
+                   + f'exec python3 -I {shlex.quote(str(tool_path(spec)))} "$@"\n')
+    tmp.chmod(0o755)
+    tmp.replace(path)
+
+
+def running_container(spec: dict) -> str | None:
+    found = containers(spec)
+    if len(found) > 1:
+        raise DeployError(f"{spec['name']}: expected one container, found {len(found)}")
+    return found[0]["Id"] if found and found[0]["State"] == "running" else None
+
+
+def pause(spec: dict, images: dict, container: str | None) -> None:
+    """Stop the app, unless it's busy."""
+    tool(spec, images, "busy")
+    if not container:
+        return
+    run("podman", "stop", "-t", "20", container)
+    try:
+        # It could have started something just before it stopped.
+        tool(spec, images, "busy")
+    except DeployError:
+        run("podman", "start", container)
+        raise
 
 
 # --- health ---------------------------------------------------------------------
@@ -213,10 +320,14 @@ def check_candidate(spec: dict, image: str) -> None:
         run("podman", "network", "rm", "-f", name, check=False)
 
 
-def live_container(spec: dict) -> dict | None:
+def containers(spec: dict) -> list[dict]:
     out = run("podman", "ps", "-a", "--format", "json", "--filter",
-              f"label=com.docker.compose.project={PROJECT_PREFIX}{spec['name']}").stdout
-    found = json.loads(out or "[]")
+              f"label=com.docker.compose.project={project(spec)}").stdout
+    return json.loads(out or "[]")
+
+
+def live_container(spec: dict) -> dict | None:
+    found = containers(spec)
     if len(found) != 1:
         return None
     return json.loads(run("podman", "inspect", found[0]["Id"]).stdout)[0]
@@ -231,17 +342,24 @@ def is_live(spec: dict, image: str) -> bool:
     if not c or c["Image"] != image or not c["State"]["Running"]:
         return False
     ip = (c["NetworkSettings"]["Networks"].get(NETWORK) or {}).get("IPAddress")
-    return bool(ip) and probe(spec, NETWORK, ip)
+    if not ip or not probe(spec, NETWORK, ip):
+        return False
+    if "live_check" not in spec:
+        return True
+    try:
+        return run("podman", "exec", c["Id"], *spec["live_check"], check=False, timeout=30).returncode == 0
+    except DeployError:
+        return False
 
 
-def start(spec: dict, image: str) -> None:
+def start(spec: dict, images: dict) -> None:
     d = HOME / "config" / spec["name"] / spec["key"]
     d.mkdir(parents=True, exist_ok=True)
     (d / "compose.yaml").write_text(spec["compose"])
-    run("podman", "compose", "-p", PROJECT_PREFIX + spec["name"], "-f", str(d / "compose.yaml"),
-        "up", "-d", env={"APP_IMAGE": image, "TUNNEL_NETWORK": NETWORK, "PODMAN_COMPOSE_WARNING_LOGS": "false"})
+    run("podman", "compose", "-p", project(spec), "-f", str(d / "compose.yaml"),
+        "up", "-d", env={**images, "TUNNEL_NETWORK": NETWORK, "PODMAN_COMPOSE_WARNING_LOGS": "false"})
     for _ in range(TRIES):
-        if is_live(spec, image):
+        if is_live(spec, images["APP_IMAGE"]):
             return
         time.sleep(1)
     raise DeployError(f"{spec['name']}: not healthy after starting")
@@ -264,33 +382,79 @@ def save_state(state: dict) -> None:
     tmp.replace(HOME / "state.json")
 
 
+def images_of(have: dict) -> dict[str, str]:
+    """A recorded release's images. Releases from before "images" have one."""
+    return have.get("images") or {"APP_IMAGE": have["image"]}
+
+
+def restore(spec: dict, old: dict | None, stopped: str | None, switched: bool) -> str:
+    """Go back after a failure. Returns what happened, or raises."""
+    if not old:
+        if stopped and run("podman", "container", "exists", stopped, check=False).returncode == 0:
+            run("podman", "start", stopped)
+            return ("Started the earlier container again"
+                    + (", but other parts have moved to the new release" if switched else ""))
+        raise DeployError("There is no earlier release to restore")
+    log(f"{spec['name']}: restoring {old['spec']['commit'][:12]}")
+    problem = ""
+    if switched:
+        # In this order for the same reason as in deploy_app.
+        for c in containers(spec):
+            run("podman", "stop", "-t", "20", c["Id"], check=False)
+        try:
+            tool(old["spec"], images_of(old), "switch")
+        except DeployError as e:
+            problem = f", BUT NOT EVERYTHING: {e}"
+    start(old["spec"], images_of(old))
+    if "tool" in old["spec"]:
+        install_tool(old["spec"], images_of(old))
+    return f"Restored {old['spec']['commit'][:12]} (data isn't rolled back){problem}"
+
+
 def deploy_app(state: dict, spec: dict, release: str) -> None:
-    name, old = spec["name"], state["apps"].get(spec["name"])
+    name, old, has_tool = spec["name"], state["apps"].get(spec["name"]), "tool" in spec
     try:
-        image = build(spec)
-        check_candidate(spec, image)
+        images = build(spec)
+        check_candidate(spec, images["APP_IMAGE"])
+        if has_tool:
+            tool(spec, images, "test")
     except DeployError as e:
         state["failed"][name] = {"key": spec["key"], "error": str(e)}
         save_state(state)
         raise
-    log(f"{name}: starting {image[:12]}")
     # Saved first: if we're interrupted, this release isn't retried by itself.
     state["failed"][name] = {"key": spec["key"], "error": "interrupted while starting"}
     save_state(state)
+    stopped, switched = None, False
     try:
-        start(spec, image)
-    except DeployError as e:
+        if has_tool:
+            # The app is stopped until everything else has moved, so it can't
+            # start anything that moving would interrupt.
+            stopped = running_container(spec)
+            pause(spec, images, stopped)
+            tool(spec, images, "backup")
+            switched = True  # even if it fails halfway
+            tool(spec, images, "switch")
+        log(f"{name}: starting {images['APP_IMAGE'][:12]}")
+        start(spec, images)
+        if has_tool:
+            install_tool(spec, images)
+    except Busy:
+        state["failed"].pop(name)  # nothing is wrong with the release
+        save_state(state)
+        raise
+    except Exception as e:  # whatever it is, don't leave the app stopped
         state["failed"][name]["error"] = str(e)
         save_state(state)
-        if not old:
-            raise DeployError(f"{e}. There is no earlier release to restore") from None
-        log(f"{name}: {e}; restoring {old['spec']['commit'][:12]}")
+        log(f"{name}: {e}")
         try:
-            start(old["spec"], old["image"])
-        except DeployError as e2:
+            result = restore(spec, old, stopped, switched)
+        except Exception as e2:
+            if not old:
+                raise DeployError(f"{e}. {e2}") from None
             raise DeployError(f"{e}. RESTORING FAILED TOO: {e2}") from None
-        raise DeployError(f"{e}. Restored {old['spec']['commit'][:12]} (data isn't rolled back)") from None
-    state["apps"][name] = {"spec": spec, "image": image, "release": release,
+        raise DeployError(f"{e}. {result}") from None
+    state["apps"][name] = {"spec": spec, "image": images["APP_IMAGE"], "images": images, "release": release,
                            "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     state["failed"].pop(name, None)
     save_state(state)
@@ -330,7 +494,7 @@ def cmd_up(args: argparse.Namespace) -> None:
     for name, have in load_state()["apps"].items():
         try:
             if not is_live(have["spec"], have["image"]):
-                start(have["spec"], have["image"])
+                start(have["spec"], images_of(have))
             log(f"{name}: {have['spec']['commit'][:12]} is live")
         except DeployError as e:
             errors.append(str(e))
