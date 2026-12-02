@@ -25,9 +25,15 @@ jobs:
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BEFORE: ${{ github.event.before }}
+          # Reads the apps' public PRs. This repository's token can't write there.
+          GH_TOKEN: ${{ github.token }}
         run: |
           trusted=$(mktemp -d)
           git show origin/main:bin/deploy > "$trusted/deploy"
+          # The review rules and their config also come from main, so a release
+          # PR can't change how it's reviewed. Missing until they're on main.
+          git show origin/main:bin/review > "$trusted/review" 2>/dev/null || rm -f "$trusted/review"
+          git show origin/main:review.json > "$trusted/review.json" 2>/dev/null || rm -f "$trusted/review.json"
           cat > "$trusted/check.py" <<'PY'
           import importlib.machinery, importlib.util, os, subprocess, sys
           from pathlib import Path
@@ -67,9 +73,31 @@ jobs:
                   lines.append(f"- **{name}**: {what}")
           if len(lines) == 2:
               lines.append("No app changes.")
+          # Review rules, for release PRs only: merging past a failed review
+          # mustn't turn main red.
+          failed = False
+          if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and (here / "review").exists():
+              rl = importlib.machinery.SourceFileLoader("review", str(here / "review"))
+              review = importlib.util.module_from_spec(importlib.util.spec_from_loader("review", rl))
+              rl.exec_module(review)
+              config = review.load_config((here / "review.json").read_text())
+              api = review.github_api(os.environ.get("GH_TOKEN"))
+              for name in sorted(new):
+                  o, n = old.get(name), new[name]
+                  if not o or o["commit"] == n["commit"]:
+                      continue
+                  repo = deploy.HOME / "repos" / f"{name}.git"
+                  if deploy.git(repo, "merge-base", "--is-ancestor", o["commit"], n["commit"], check=False).returncode:
+                      lines += ["", f"### Review: {name}", "", "A rollback: not reviewed."]
+                      continue
+                  report = review.review_app(name, o["commit"], n["commit"], repo, config, deploy.git, api)
+                  lines += ["", report.markdown()]
+                  failed = failed or bool(report.fails)
           print("\n".join(lines))
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write("\n".join(lines) + "\n")
+          if failed:
+              sys.exit("The review rules found problems: see the summary.")
           PY
           python3 -I "$trusted/check.py"
 
