@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import io
 import json
+import secrets
 import os
 import re
 import shlex
@@ -21,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -463,29 +465,125 @@ def deploy_app(state: dict, spec: dict, release: str) -> None:
 
 # --- commands -------------------------------------------------------------------
 
-def cmd_apply(args: argparse.Namespace) -> None:
+def apply(retry: bool = False, dry_run: bool = False) -> tuple[str, dict[str, tuple[str, str]]]:
+    """Deploy what changed. Returns the release and, for each app, what happened:
+    unchanged, would, deployed, waiting (something was busy), refused or failed.
+    """
     repo = fetch("deploy")
     release = git(repo, "rev-parse", "refs/heads/main").stdout.strip()
-    wanted, state, errors = load_release(repo, release), load_state(), []
+    wanted, state, results = load_release(repo, release), load_state(), {}
     for name, spec in wanted.items():
         have, failed = state["apps"].get(name), state["failed"].get(name)
-        if failed and failed["key"] == spec["key"] and not args.retry:
-            errors.append(f"{name}: this release failed before ({failed['error']}); use --retry to try again")
+        if failed and failed["key"] == spec["key"] and not retry:
+            results[name] = ("refused", f"{name}: this release failed before ({failed['error']}); use --retry to try again")
         elif have and have["spec"]["key"] == spec["key"]:
             log(f"{name}: already on {spec['commit'][:12]}")
             state["failed"].pop(name, None)  # an older failure: that release was replaced
             save_state(state)
-        elif args.dry_run:
+            results[name] = ("unchanged", "")
+        elif dry_run:
             log(f"{name}: would deploy {spec['commit'][:12]} (now {have['spec']['commit'][:12] if have else 'none'})")
+            results[name] = ("would", "")
         else:
             try:
                 deploy_app(state, spec, release)
+                results[name] = ("deployed", spec["commit"][:12])
+            except Busy as e:
+                results[name] = ("waiting", str(e))
             except DeployError as e:
-                errors.append(str(e))
+                results[name] = ("failed", str(e))
     for name in sorted(set(state["apps"]) - set(wanted)):
         log(f"{name}: no longer in the release; left running, remove it by hand")
+    return release, results
+
+
+def cmd_apply(args: argparse.Namespace) -> None:
+    _, results = apply(args.retry, args.dry_run)
+    errors = [msg for what, msg in results.values() if what in ("refused", "waiting", "failed")]
     if errors:
         raise DeployError("\n".join(errors))
+
+
+# --- automatic deploys ----------------------------------------------------------
+#
+# A LaunchAgent runs `deploy auto` every few minutes. It asks GitHub for the
+# commit on main, and only deploys when that changed, or when a release is
+# waiting for something to finish. Merging a release PR is still the approval.
+
+def auto_file(name: str) -> Path:
+    return HOME / {"AUTO": "auto.json", "PAUSED": "paused", "NOTIFY": "notify.json"}[name]
+
+
+def notify(text: str) -> None:
+    """Through ntfy, if it's on. The text never holds anything secret or agent-written."""
+    try:
+        cfg = json.loads(auto_file("NOTIFY").read_text())
+    except (OSError, ValueError):
+        return
+    try:
+        req = urllib.request.Request(f"{cfg['server'].rstrip('/')}/{cfg['topic']}", data=text.encode(),
+                                     method="POST", headers={"Title": "Deploy"})
+        urllib.request.urlopen(req, timeout=10).close()
+    except Exception as e:  # never stop a deploy over a notification
+        log(f"notification not sent: {type(e).__name__}")
+
+
+def cmd_auto(args: argparse.Namespace) -> None:
+    if auto_file("PAUSED").exists():
+        return
+    out = run("git", "ls-remote", f"{GIT_BASE}/deploy.git", "refs/heads/main", check=False,
+              env={"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}, timeout=60)
+    head = out.stdout.split()[0] if out.returncode == 0 and out.stdout.split() else ""
+    if not COMMIT.fullmatch(head):
+        log("couldn't reach GitHub; trying again later")
+        return
+    seen = json.loads(auto_file("AUTO").read_text()) if auto_file("AUTO").exists() else {}
+    if head == seen.get("seen") and not seen.get("waiting"):
+        return
+    if run("podman", "info", check=False, timeout=60).returncode:
+        log("Podman isn't running; trying again later")
+        return
+    release, results = apply()
+    waiting = sorted(n for n, (what, _) in results.items() if what == "waiting")
+    for name, (what, msg) in sorted(results.items()):
+        if what == "deployed":
+            notify(f"{name}: {msg} is live")
+        elif what == "failed":
+            log(msg)
+            notify(f"{name}: the deploy failed. See ~/Library/Logs/BooperNet/deploy.log")
+        elif what == "waiting":
+            log(msg)
+            if name not in seen.get("waiting", []):
+                notify(f"{name}: waiting for a run to end before deploying")
+    tmp = auto_file("AUTO").with_suffix(".tmp")
+    tmp.write_text(json.dumps({"seen": release, "waiting": waiting, "at": datetime.now(timezone.utc).isoformat()}))
+    tmp.replace(auto_file("AUTO"))
+
+
+def cmd_pause(args: argparse.Namespace) -> None:
+    auto_file("PAUSED").touch()
+    print("automatic deploys are paused; `deploy resume` turns them on again")
+
+
+def cmd_resume(args: argparse.Namespace) -> None:
+    auto_file("PAUSED").unlink(missing_ok=True)
+    print("automatic deploys are on")
+
+
+def cmd_notify(args: argparse.Namespace) -> None:
+    if args.action == "off":
+        auto_file("NOTIFY").unlink(missing_ok=True)
+        print("notifications are off")
+        return
+    if args.action == "on":
+        topic = secrets.token_hex(20)
+        tmp = auto_file("NOTIFY").with_suffix(".tmp")
+        tmp.write_text(json.dumps({"server": args.server, "topic": topic}))
+        tmp.chmod(0o600)
+        tmp.replace(auto_file("NOTIFY"))
+        # Anyone with the topic can read the messages, so it's only shown here.
+        print(f"Subscribe in the ntfy app to: {args.server.rstrip('/')}/{topic}")
+    notify("test notification")
 
 
 def cmd_up(args: argparse.Namespace) -> None:
@@ -509,6 +607,11 @@ def cmd_status(args: argparse.Namespace) -> None:
         print(f"{name}: {have['spec']['commit'][:12]} since {have['at']}, image {have['image'][:12]}, {ok}")
     for name, f in state["failed"].items():
         print(f"{name}: FAILED: {f['error']}")
+    auto = json.loads(auto_file("AUTO").read_text()) if auto_file("AUTO").exists() else {}
+    print(f"automatic deploys: {'PAUSED' if auto_file("PAUSED").exists() else 'on'}"
+          + (f", last checked {auto['at'][:19]}Z" if auto.get("at") else ", not checked yet")
+          + (f", waiting: {', '.join(auto['waiting'])}" if auto.get("waiting") else "")
+          + f"; notifications {'on' if auto_file("NOTIFY").exists() else 'off'}")
     if not state["apps"] and not state["failed"]:
         print("nothing has been deployed")
 
@@ -522,12 +625,21 @@ def main() -> None:
     s.set_defaults(func=cmd_apply)
     sub.add_parser("up", help="start what is recorded, without fetching or building").set_defaults(func=cmd_up)
     sub.add_parser("status", help="show what is live").set_defaults(func=cmd_status)
+    sub.add_parser("auto", help="deploy if main changed (run by the LaunchAgent)").set_defaults(func=cmd_auto)
+    sub.add_parser("pause", help="stop automatic deploys").set_defaults(func=cmd_pause)
+    sub.add_parser("resume", help="start automatic deploys again").set_defaults(func=cmd_resume)
+    s = sub.add_parser("notify", help="ntfy notifications: on (new topic), off, or test")
+    s.add_argument("action", choices=["on", "off", "test"])
+    s.add_argument("--server", default="https://ntfy.sh")
+    s.set_defaults(func=cmd_notify)
     args = p.parse_args()
     HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (HOME / "lock").open("w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
+            if args.func is cmd_auto:
+                return  # a deploy is running; the next check sees it
             sys.exit("deploy: already running")
         try:
             args.func(args)
