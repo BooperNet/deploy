@@ -1,0 +1,19 @@
+{
+  "port": 8080,
+  "health": "/healthz",
+  "project": "control",
+  "containerfile": "control/Containerfile",
+  "images": {
+    "WB_GATEWAY_IMAGE": "gateway",
+    "WB_WORKBENCH_IMAGE": "image"
+  },
+  "tool": "bin/wb",
+  "live_check": ["python3", "/app/bin/wb", "release", "check"],
+  "test_env": {
+    "PUBLIC_ORIGIN": "https://test.invalid",
+    "CF_ACCESS_TEAM_DOMAIN": "test.invalid",
+    "CF_ACCESS_AUD": "made-up-for-the-test",
+    "ALLOWED_EMAILS": "nobody@test.invalid",
+    "WB_HOME": "/tmp/wb"
+  }
+}

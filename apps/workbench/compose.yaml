@@ -1,0 +1,79 @@
+# Deployed by bin/deploy, which sets the images to the IDs it built.
+# Workbench control plane at https://workbench.boopernet.dev (Tunnel + Access).
+#
+# It drives workbenches through the rootless Podman API socket inside the
+# Podman machine, which gives it control of the whole VM (accepted in the
+# plan's trust zones). It never runs agent-written code.
+#
+# WB_HOME is mounted at the same path as on the Mac, because bin/wb passes
+# host paths (CA, policy, logs) to `podman run -v`, and the machine serves
+# /Users at the same path. keep-id maps the VM user (core, which owns the
+# socket and the files) to the container's uid 10001.
+services:
+  workbench-control:
+    image: ${APP_IMAGE:?set by bin/deploy}
+    pull_policy: never
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      # The Podman socket can't be relabeled for SELinux.
+      - label=disable
+    userns_mode: keep-id:uid=10001,gid=10001
+    tmpfs:
+      - /tmp:size=64m
+    environment:
+      PUBLIC_ORIGIN: https://workbench.boopernet.dev
+      CF_ACCESS_TEAM_DOMAIN: boopernet-auth.cloudflareaccess.com
+      CF_ACCESS_AUD_FILE: /run/secrets/workbench_access_aud
+      ALLOWED_EMAILS_FILE: /run/secrets/phone_remote_allowed_emails
+      WB_HOME: ${HOME}/.local/share/boopernet-workbench
+      # The release's other images, for the workbenches it starts.
+      WB_GATEWAY_IMAGE: ${WB_GATEWAY_IMAGE:?set by bin/deploy}
+      WB_WORKBENCH_IMAGE: ${WB_WORKBENCH_IMAGE:?set by bin/deploy}
+      GITHUB_APP_KEY_FILE: /run/secrets/wb_github_app_key
+      # The merge bot's own App. It's off unless config.json lists repositories.
+      MERGE_APP_KEY_FILE: /run/secrets/merge_bot_key
+      GITHUB_CLIENT_ID: Iv23liKB6aig4hdNmera
+      GITHUB_CLIENT_SECRET_FILE: /run/secrets/wb_github_client_secret
+      GITHUB_ALLOWED_LOGIN: bjornarfl
+    secrets:
+      - workbench_access_aud
+      - phone_remote_allowed_emails
+      - wb_github_app_key
+      - wb_github_client_secret
+      - merge_bot_key
+    volumes:
+      # Rootless socket of the machine's user (uid 501, same as the Mac user).
+      - /run/user/501/podman/podman.sock:/run/podman/podman.sock
+      - ${HOME}/.local/share/boopernet-workbench:${HOME}/.local/share/boopernet-workbench
+    # Not published: the Tunnel reaches it as http://workbench-control:8080.
+    networks:
+      tunnel:
+        aliases:
+          - workbench-control
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+    restart: unless-stopped
+
+networks:
+  tunnel:
+    external: true
+    name: ${TUNNEL_NETWORK:-boopernet-tunnel}
+
+secrets:
+  workbench_access_aud:
+    external: true
+  # Same allowlist as phone-remote (the user's GitHub email). podman-compose
+  # can't rename external secrets, so it keeps phone-remote's name.
+  phone_remote_allowed_emails:
+    external: true
+  wb_github_app_key:
+    external: true
+  wb_github_client_secret:
+    external: true
+  merge_bot_key:
+    external: true
