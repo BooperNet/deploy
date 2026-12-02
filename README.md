@@ -90,6 +90,25 @@ Because of that, step 2 doesn't check the real secrets. If one is missing or
 wrong, the new container can fail in step 3, after the old one has stopped. Apps
 that need a database or another service to start aren't supported yet.
 
+### Automatic deploys
+
+`deploy auto` asks GitHub for the commit on this repository's `main`. It only
+deploys when that changed, or when a release is waiting for something to
+finish, such as a workbench run. A LaunchAgent runs it every 5 minutes
+(`infra/ops/install-deploy-agent.sh`), so **merging a release PR is the only
+step**. It goes live within about 5 minutes.
+
+```sh
+deploy pause             # stop automatic deploys, for example while you use something
+deploy resume            # start them again
+deploy notify on         # phone notifications through ntfy; shows the topic to subscribe to
+deploy notify test|off
+```
+
+A release that failed isn't tried again until there's a new one. Notifications
+only say which app went live, failed or is waiting. Anyone who knows the topic
+can read them, and it's only shown when you turn them on.
+
 ### More complex apps
 
 `app.json` can also have these settings. workbench uses all of them:

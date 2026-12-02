@@ -1,6 +1,8 @@
 """Tests for bin/deploy without Podman: python3 -m unittest discover -s tests"""
 
 import hashlib
+import io
+from contextlib import redirect_stdout
 import importlib.machinery
 import importlib.util
 import json
@@ -356,6 +358,118 @@ class LiveChecks(unittest.TestCase):
     def test_slow_commands_stop(self):
         with self.assertRaisesRegex(deploy.DeployError, "too long"):
             deploy.run(sys.executable, "-c", "import time; time.sleep(9)", timeout=0.2)
+
+
+class Automatic(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.head, self.results, self.applied, self.sent, self.podman_down = "a" * 40, {}, 0, [], False
+
+        def run(*cmd, **kw):
+            if cmd[:2] == ("git", "ls-remote"):
+                return SimpleNamespace(returncode=0 if self.head else 2, stdout=f"{self.head}\trefs/heads/main\n" if self.head else "")
+            if cmd[:2] == ("podman", "info"):
+                return SimpleNamespace(returncode=int(self.podman_down), stdout="")
+            raise AssertionError(cmd)
+
+        def apply():
+            self.applied += 1
+            return self.head, dict(self.results)
+
+        for name, value in (("HOME", Path(tmp.name)), ("log", lambda m: None), ("run", run), ("apply", apply),
+                            ("notify", self.sent.append)):
+            patch = mock.patch.object(deploy, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def auto(self):
+        deploy.cmd_auto(None)
+
+    def test_only_when_main_changes(self):
+        self.results = {"hello": ("deployed", "aaaa"), "other": ("unchanged", "")}
+        self.auto()
+        self.auto()
+        self.assertEqual((self.applied, self.sent), (1, ["hello: aaaa is live"]))
+        self.head = "b" * 40
+        self.results = {"hello": ("failed", "boom"), "x": ("refused", "failed before")}
+        self.auto()
+        self.auto()
+        self.assertEqual(self.applied, 2)
+        self.assertEqual(self.sent[1:], ["hello: the deploy failed. See ~/Library/Logs/BooperNet/deploy.log"])
+
+    def test_waiting_tries_again_and_tells_once(self):
+        self.results = {"wb": ("waiting", "a run")}
+        self.auto()
+        self.auto()
+        self.assertEqual(self.applied, 2)
+        self.assertEqual(self.sent, ["wb: waiting for a run to end before deploying"])
+        self.results = {"wb": ("deployed", "cccc")}
+        self.auto()
+        self.auto()
+        self.assertEqual((self.applied, self.sent[-1]), (3, "wb: cccc is live"))
+
+    def test_paused_offline_or_no_podman(self):
+        deploy.auto_file("PAUSED").touch()
+        self.auto()
+        deploy.auto_file("PAUSED").unlink()
+        self.head = ""
+        self.auto()
+        self.head, self.podman_down = "not a commit", False
+        self.auto()
+        self.head, self.podman_down = "a" * 40, True
+        self.auto()
+        self.assertEqual(self.applied, 0)
+        self.assertFalse(deploy.auto_file("AUTO").exists())  # checked again next time
+        self.podman_down = False
+        self.auto()
+        self.assertEqual(self.applied, 1)
+
+
+    def test_status_says_whether_it_is_paused(self):
+        with mock.patch.object(deploy, "is_live", lambda s, i: True):
+            for paused, want in ((True, "automatic deploys: PAUSED, not checked yet; notifications off"),
+                                 (False, "automatic deploys: on, last checked 2026-12-02T08:00:00Z, waiting: wb; notifications off")):
+                if paused:
+                    deploy.auto_file("PAUSED").touch()
+                else:
+                    deploy.auto_file("PAUSED").unlink()
+                    deploy.auto_file("AUTO").write_text('{"at": "2026-12-02T08:00:00+00:00", "waiting": ["wb"]}')
+                with redirect_stdout(io.StringIO()) as out:
+                    deploy.cmd_status(None)
+                self.assertIn(want, out.getvalue())
+
+
+class Notifications(unittest.TestCase):
+    def test_off_unless_set_and_never_fatal(self):
+        posts = []
+
+        class Fake:
+            def close(self):
+                pass
+
+        def urlopen(req, timeout):
+            posts.append((req.full_url, req.data, req.get_method()))
+            if b"fail" in req.data:
+                raise OSError("down")
+            return Fake()
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(deploy, "HOME", Path(tmp)), \
+                mock.patch.object(deploy.urllib.request, "urlopen", urlopen), mock.patch.object(deploy, "log", lambda m: None):
+            deploy.notify("x")
+            self.assertEqual(posts, [])
+            with redirect_stdout(io.StringIO()) as out:
+                deploy.cmd_notify(SimpleNamespace(action="on", server="https://ntfy.example/"))
+            topic = json.loads(deploy.auto_file("NOTIFY").read_text())["topic"]
+            self.assertRegex(topic, "^[0-9a-f]{40}$")
+            self.assertEqual(deploy.auto_file("NOTIFY").stat().st_mode & 0o777, 0o600)
+            self.assertIn(f"https://ntfy.example/{topic}", out.getvalue())
+            self.assertEqual(posts, [(f"https://ntfy.example/{topic}", b"test notification", "POST")])
+            deploy.notify("fail")
+            with redirect_stdout(io.StringIO()):
+                deploy.cmd_notify(SimpleNamespace(action="off", server=""))
+            deploy.notify("y")
+            self.assertEqual(len(posts), 2)
 
 
 class Records(unittest.TestCase):
