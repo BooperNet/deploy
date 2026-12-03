@@ -129,6 +129,22 @@ A release that failed isn't tried again until there's a new one. Notifications
 only say which app went live, failed or is waiting. Anyone who knows the topic
 can read them, and it's only shown when you turn them on.
 
+### Requests from the control plane
+
+The workbench control plane's Services page can ask for a release PR. It never
+gets the release bot's key and never writes here. Instead, it drops a small file
+in `~/.local/share/boopernet-workbench/ops/requests/`. `deploy auto` runs
+the installed `propose` for each valid request (at most 5 each run), even while
+automatic deploys are paused. Its answer goes in `ops/results/`. The
+LaunchAgent also runs `deploy auto` when that folder changes. A request can
+only name an app and, optionally, a full commit. Rollbacks stay in the
+terminal. **Merging the PR is still the approval.** At worst, a broken control
+plane could open release PRs.
+
+Each run also writes `ops/status.json`: what is live, what failed, the
+approved release on `main`, and whether automatic deploys are paused. There are
+no secrets in it.
+
 ### More complex apps
 
 `app.json` can also have these settings. workbench uses all of them:

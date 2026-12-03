@@ -440,6 +440,93 @@ class Automatic(unittest.TestCase):
                 self.assertIn(want, out.getvalue())
 
 
+class ControlPlane(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home, self.ops = Path(tmp.name) / "deploy", Path(tmp.name) / "ops"
+        self.home.mkdir()
+        (self.ops / "requests").mkdir(parents=True)
+        self.calls = []
+
+        def run(*cmd, **kw):
+            self.calls.append(cmd)
+            return SimpleNamespace(returncode=0, stdout=f"{cmd[1]}: proposed bbbb in https://github.com/BooperNet/deploy/pull/42\n",
+                                   stderr="")
+
+        for name, value in (("HOME", self.home), ("OPS", self.ops), ("log", lambda m: None), ("run", run)):
+            patch = mock.patch.object(deploy, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def request(self, name, doc):
+        path = self.ops / "requests" / name
+        path.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+        return path
+
+    def result(self, rid):
+        return json.loads((self.ops / "results" / f"{rid}.json").read_text())
+
+    def test_proposes_and_answers(self):
+        self.request("a" * 16 + ".json", {"action": "propose", "app": "hello"})
+        self.request("b" * 16 + ".json", {"action": "propose", "app": "hello", "commit": SHA})
+        deploy.serve_requests()
+        self.assertEqual(self.calls, [(str(self.home / "bin/propose"), "hello"),
+                                      (str(self.home / "bin/propose"), "hello", "--commit", SHA)])
+        r = self.result("a" * 16)
+        self.assertEqual((r["ok"], r["app"], r["pr"]), (True, "hello", "https://github.com/BooperNet/deploy/pull/42"))
+        self.assertEqual(list((self.ops / "requests").iterdir()), [])
+
+    def test_refuses_bad_requests_without_running_anything(self):
+        bad = {"1" * 16: {"action": "deploy", "app": "hello"},
+               "2" * 16: {"action": "propose", "app": "hello; rm -rf /"},
+               "3" * 16: {"action": "propose", "app": "hello", "commit": "--rollback"},
+               "4" * 16: {"action": "propose", "app": "hello", "rollback": True},
+               "5" * 16: "x" * 2000}
+        for rid, doc in bad.items():
+            self.request(rid + ".json", doc)
+        deploy.serve_requests()
+        self.assertEqual(self.calls, [])
+        for rid in bad:
+            self.assertFalse(self.result(rid)["ok"])
+
+    def test_links_and_odd_names(self):
+        target = self.ops / "secret.json"
+        target.write_text(json.dumps({"action": "propose", "app": "hello"}))
+        (self.ops / "requests" / ("c" * 16 + ".json")).symlink_to(target)
+        self.request("notanid.json", {"action": "propose", "app": "hello"})
+        self.request(".half.json.tmp", "{")
+        deploy.serve_requests()
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.result("c" * 16)["ok"])
+        self.assertTrue(target.exists())
+        self.assertEqual([p.name for p in (self.ops / "requests").iterdir()], [".half.json.tmp"])
+
+    def test_limit_each_run(self):
+        for i in range(deploy.MAX_REQUESTS + 2):
+            self.request(f"{i:016x}.json", {"action": "propose", "app": "hello"})
+        deploy.serve_requests()
+        self.assertEqual(len(self.calls), deploy.MAX_REQUESTS)
+        self.assertEqual(len(list((self.ops / "requests").iterdir())), 2)
+
+    def test_status(self):
+        deploy.save_state({"apps": {"workbench": {"spec": {"commit": SHA, "project": "control"}, "image": "i" * 64,
+                                                  "at": "2026-12-01T00:00:00Z"}},
+                           "failed": {"hello": {"key": "k", "error": "boom"}}})
+        deploy.auto_file("PAUSED").touch()
+        with mock.patch.object(deploy, "approved_release", lambda: {"workbench": SHA}):
+            deploy.write_status()
+        status = json.loads((self.ops / "status.json").read_text())
+        self.assertEqual(status["apps"]["workbench"]["project"], "control")
+        self.assertEqual(status["failed"], {"hello": "boom"})
+        self.assertEqual(status["approved"], {"workbench": SHA})
+        self.assertTrue(status["auto"]["paused"])
+
+    def test_never_stops_auto(self):
+        with mock.patch.object(deploy, "load_state", side_effect=ValueError("broken")):
+            deploy.write_status_safely()  # no exception
+
+
 class Notifications(unittest.TestCase):
     def test_off_unless_set_and_never_fatal(self):
         posts = []

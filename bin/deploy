@@ -586,6 +586,134 @@ def cmd_notify(args: argparse.Namespace) -> None:
     notify("test notification")
 
 
+# --- the control plane ----------------------------------------------------------
+#
+# The workbench control plane must never write here or hold the release bot's
+# key. It can only ask for a release PR: it drops a small file in
+# OPS/requests, and `deploy auto` runs the installed `propose` for it. The
+# LaunchAgent also runs `deploy auto` when that folder changes. Merging the PR
+# is still the approval. The answer goes to OPS/results, and OPS/status.json
+# says what is live, so the control plane can show it. Nothing here is secret.
+
+OPS = Path(os.environ.get("DEPLOY_OPS", Path.home() / ".local/share/boopernet-workbench/ops"))
+REQUEST_FILE = re.compile(r"([0-9a-f]{16,32})\.json")
+MAX_REQUESTS = 5  # each run; the rest wait for the next one
+KEEP_RESULTS = 24 * 3600
+
+
+def read_request(path: Path) -> dict:
+    """A request is {"action": "propose", "app": name, "commit": SHA or null}."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise DeployError("the request isn't a plain file") from None
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not (st.st_mode & 0o170000 == 0o100000) or st.st_size > 1024:
+            raise DeployError("the request isn't a small plain file")
+        text = f.read(1025).decode("utf-8", errors="replace")
+    req = parse(text, "the request", {"action", "app"}, frozenset({"commit"}))
+    commit = req.get("commit")
+    if req["action"] != "propose":
+        raise DeployError("unknown action")
+    if not isinstance(req["app"], str) or not NAME.fullmatch(req["app"]):
+        raise DeployError("not a valid app name")
+    if commit is not None and not (isinstance(commit, str) and COMMIT.fullmatch(commit)):
+        raise DeployError("commit must be a full SHA")
+    return req
+
+
+def write_json(path: Path, doc: dict) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(doc, indent=2))
+    tmp.replace(path)
+
+
+def propose_for(req: dict) -> dict:
+    """Run the installed release bot. Rollbacks stay in the terminal."""
+    cmd = [str(HOME / "bin" / "propose"), req["app"], *(["--commit", req["commit"]] if req.get("commit") else [])]
+    try:
+        proc = run(*cmd, check=False, timeout=300)
+    except DeployError as e:
+        return {"ok": False, "message": str(e)}
+    out = (proc.stdout.strip() + "\n" + proc.stderr.strip()).strip()[-800:]
+    pr = re.search(r"https://github\.com/BooperNet/deploy/pull/[0-9]+", out)
+    return {"ok": proc.returncode == 0, "message": out or f"propose exited with {proc.returncode}",
+            "pr": pr.group(0) if pr else None}
+
+
+def serve_requests() -> None:
+    inbox, outbox = OPS / "requests", OPS / "results"
+    if inbox.is_symlink() or not inbox.is_dir():
+        return
+    outbox.mkdir(mode=0o700, exist_ok=True)
+    now = time.time()
+    for old in outbox.iterdir():
+        if old.is_file() and not old.is_symlink() and now - old.stat().st_mtime > KEEP_RESULTS:
+            old.unlink(missing_ok=True)
+    waiting = []
+    for path in sorted(inbox.iterdir(), key=lambda p: p.name):
+        if REQUEST_FILE.fullmatch(path.name):
+            waiting.append(path)
+        elif not path.name.startswith("."):  # dot files are the control plane's, half written
+            path.unlink(missing_ok=True)
+    for path in waiting[:MAX_REQUESTS]:
+        m = REQUEST_FILE.fullmatch(path.name)
+        try:
+            req = read_request(path)
+            log(f"control plane asks to propose {req['app']}" + (f" at {req['commit'][:12]}" if req.get("commit") else ""))
+            result = {"app": req["app"], **propose_for(req)}
+        except DeployError as e:
+            result = {"app": None, "ok": False, "message": str(e)}
+        path.unlink(missing_ok=True)
+        write_json(outbox / f"{m.group(1)}.json", {"id": m.group(1), "action": "propose", **result,
+                                                   "at": datetime.now(timezone.utc).isoformat()})
+
+
+def approved_release() -> dict[str, str]:
+    """The app commits on deploy's main, as last seen by `deploy auto`."""
+    seen = json.loads(auto_file("AUTO").read_text()).get("seen") if auto_file("AUTO").exists() else None
+    repo = HOME / "repos" / "deploy.git"
+    if not (isinstance(seen, str) and COMMIT.fullmatch(seen) and repo.exists()):
+        return {}
+    proc = git(repo, "show", f"{seen}:release.json", check=False)
+    return json.loads(proc.stdout).get("apps", {}) if proc.returncode == 0 else {}
+
+
+def write_status() -> None:
+    if OPS.is_symlink() or not OPS.is_dir():
+        return
+    state = load_state()
+    auto = json.loads(auto_file("AUTO").read_text()) if auto_file("AUTO").exists() else {}
+    write_json(OPS / "status.json", {
+        "version": 1,
+        "at": datetime.now(timezone.utc).isoformat(),
+        "apps": {name: {"commit": have["spec"]["commit"], "since": have["at"], "image": have["image"],
+                        "project": have["spec"].get("project", name)}
+                 for name, have in state["apps"].items()},
+        "failed": {name: f["error"][-600:] for name, f in state["failed"].items()},
+        "approved": approved_release(),
+        "auto": {"paused": auto_file("PAUSED").exists(), "checked": auto.get("at"),
+                 "waiting": auto.get("waiting", [])},
+    })
+
+
+def safely(step) -> None:
+    """The control plane's part never stops `deploy auto`."""
+    try:
+        step()
+    except Exception as e:
+        log(f"control plane: {step.__name__} failed: {type(e).__name__}: {e}")
+
+
+def serve_requests_safely() -> None:
+    safely(serve_requests)
+
+
+def write_status_safely() -> None:
+    safely(write_status)
+
+
 def cmd_up(args: argparse.Namespace) -> None:
     """Start what is recorded as live: the same images, with nothing fetched or built."""
     errors = []
@@ -634,6 +762,15 @@ def main() -> None:
     s.set_defaults(func=cmd_notify)
     args = p.parse_args()
     HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if args.func is cmd_auto:
+        # Requests don't wait for a deploy, nor for paused automatic deploys.
+        with (HOME / "requests.lock").open("w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                pass  # another run is serving them
+            else:
+                serve_requests_safely()
     with (HOME / "lock").open("w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -645,6 +782,9 @@ def main() -> None:
             args.func(args)
         except DeployError as e:
             sys.exit(f"deploy: {e}")
+        finally:
+            if args.func is cmd_auto:
+                write_status_safely()
 
 
 if __name__ == "__main__":
