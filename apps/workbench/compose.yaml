@@ -37,6 +37,8 @@ services:
       MERGE_APP_KEY_FILE: /run/secrets/merge_bot_key
       # The Dependabot merge bot's own App. Off unless config.json lists repositories for it.
       DEPS_APP_KEY_FILE: /run/secrets/deps_bot_key
+      # The release reviewer's own App: writes the release-review check on deploy. Off unless config.json has release_review.
+      REVIEW_APP_KEY_FILE: /run/secrets/review_bot_key
       GITHUB_CLIENT_ID: Iv23liKB6aig4hdNmera
       GITHUB_CLIENT_SECRET_FILE: /run/secrets/wb_github_client_secret
       GITHUB_ALLOWED_LOGIN: bjornarfl
@@ -47,6 +49,7 @@ services:
       - wb_github_client_secret
       - merge_bot_key
       - deps_bot_key
+      - review_bot_key
     volumes:
       # Rootless socket of the machine's user (uid 501, same as the Mac user).
       - /run/user/501/podman/podman.sock:/run/podman/podman.sock
@@ -81,4 +84,6 @@ secrets:
   merge_bot_key:
     external: true
   deps_bot_key:
+    external: true
+  review_bot_key:
     external: true
