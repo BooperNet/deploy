@@ -79,6 +79,8 @@ jobs:
           if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and (here / "review").exists():
               rl = importlib.machinery.SourceFileLoader("review", str(here / "review"))
               review = importlib.util.module_from_spec(importlib.util.spec_from_loader("review", rl))
+              # Registered first: @dataclass looks its module up there (3.12 crashes without it).
+              sys.modules["review"] = review
               rl.exec_module(review)
               config = review.load_config((here / "review.json").read_text())
               api = review.github_api(os.environ.get("GH_TOKEN"))
