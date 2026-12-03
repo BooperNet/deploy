@@ -4,6 +4,7 @@
     propose hello                              the newest commit that passed CI
     propose hello --commit SHA [--rollback]    a specific commit
     propose hello --dry-run                    only show what it would do
+    propose --refresh [--dry-run]              move open release PRs onto main
 
 The bot can open release PRs, but not approve or merge them. This script starts
 itself again in a container, the only place where the bot's key is mounted. Run
@@ -35,6 +36,9 @@ ACTIONS_APP = 15368  # the name alone could be faked
 RECENT = 30  # how many commits to look through
 
 NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
+# The bot's own branches: release/<app>-<commit[:12]>-<deploy main[:7]>.
+BRANCH = re.compile(r"release/([a-z][a-z0-9-]{0,30})-([0-9a-f]{12})-[0-9a-f]{7}")
+BOT_LOGIN = "boopernet-release[bot]"
 COMMIT = re.compile(r"[0-9a-f]{40}")
 
 IMAGE = "localhost/boopernet-release-bot:latest"
@@ -167,12 +171,22 @@ def body(name: str, current: str | None, commit: str, rollback: bool, skipped: i
     return "\n".join(lines)
 
 
-def propose(gh, name: str, commit: str | None, rollback: bool, dry_run: bool) -> str:
-    base = gh.call("GET", f"/repos/{DEPLOY}/git/ref/heads/main")["object"]["sha"]
-    file = gh.call("GET", f"/repos/{DEPLOY}/contents/release.json?ref={base}")
+def read_release(gh, ref: str) -> tuple[dict, str]:
+    """release.json at a commit, and its blob SHA."""
+    file = gh.call("GET", f"/repos/{DEPLOY}/contents/release.json?ref={ref}")
     release = json.loads(base64.b64decode(file["content"]))
     if release.get("version") != 1 or not isinstance(release.get("apps"), dict):
         raise ProposeError("release.json has an unknown format")
+    return release, file["sha"]
+
+
+def dump(release: dict) -> str:
+    return json.dumps(release, indent=2) + "\n"
+
+
+def propose(gh, name: str, commit: str | None, rollback: bool, dry_run: bool) -> str:
+    base = gh.call("GET", f"/repos/{DEPLOY}/git/ref/heads/main")["object"]["sha"]
+    release, blob = read_release(gh, base)
     if gh.call("GET", f"/repos/{DEPLOY}/contents/apps/{name}/app.json?ref={base}", missing_ok=True) is None:
         raise ProposeError(f"there's no apps/{name} in {DEPLOY}; add its config first, in its own PR")
     current = release["apps"].get(name)
@@ -198,8 +212,8 @@ def propose(gh, name: str, commit: str | None, rollback: bool, dry_run: bool) ->
     try:
         title = f"{'Roll back' if rollback else 'Release'} {name} {sha[:12]}"
         gh.call("PUT", f"/repos/{DEPLOY}/contents/release.json", {
-            "message": title, "branch": branch, "sha": file["sha"],
-            "content": base64.b64encode((json.dumps(release, indent=2) + "\n").encode()).decode()})
+            "message": title, "branch": branch, "sha": blob,
+            "content": base64.b64encode(dump(release).encode()).decode()})
         pr = gh.call("POST", f"/repos/{DEPLOY}/pulls",
                      {"title": title, "head": branch, "base": "main", "body": text})
     except ProposeError:
@@ -211,12 +225,78 @@ def propose(gh, name: str, commit: str | None, rollback: bool, dry_run: bool) ->
     return f"{name}: proposed {sha[:12]} in {pr['html_url']}"
 
 
+# --- keeping open release PRs mergeable -----------------------------------------
+#
+# Each release PR changes one line of release.json. Those lines sit next to
+# each other, so once one PR merges, git sees the others as conflicting. After
+# main changes, the deployer runs `propose --refresh`. It rebuilds each open
+# release PR on the new main with only its own app changed. If main changed
+# that app in the meantime, the diff you would approve isn't the one the PR
+# showed, so the PR is closed instead, and you propose again.
+
+def refresh_pr(gh, pr: dict, base: str, main: dict, dry_run: bool) -> str | None:
+    m = BRANCH.fullmatch(pr["head"]["ref"])
+    if not m or (pr.get("user") or {}).get("login") != BOT_LOGIN or (pr["head"].get("repo") or {}).get("full_name") != DEPLOY:
+        return None  # not ours
+    name, number, branch = m.group(1), pr["number"], pr["head"]["ref"]
+    head = gh.call("GET", f"/repos/{DEPLOY}/git/commits/{pr['head']['sha']}")
+    if len(head["parents"]) != 1:
+        return f"#{number}: left alone; its branch isn't one commit by the bot"
+    parent = head["parents"][0]["sha"]
+    if parent == base:
+        return None  # already on main
+    wanted, _ = read_release(gh, pr["head"]["sha"])
+    before, _ = read_release(gh, parent)
+    commit = wanted["apps"].get(name)
+    if not (isinstance(commit, str) and COMMIT.fullmatch(commit) and commit.startswith(m.group(2))) \
+            or {**before, "apps": {**before["apps"], name: commit}} != wanted:
+        return f"#{number}: left alone; it changes more than {name}'s commit"
+
+    now = main["apps"].get(name)
+    if now != before["apps"].get(name):
+        why = (f"{name} {commit[:12]} is already the approved release on main" if now == commit else
+               f"main changed {name} since this PR was opened ({str(before['apps'].get(name))[:12]} to "
+               f"{str(now)[:12]}), so what you would approve isn't what this PR showed. Propose again")
+        if not dry_run:
+            gh.call("POST", f"/repos/{DEPLOY}/issues/{number}/comments", {"body": f"Closed by the release bot: {why}."})
+            gh.call("PATCH", f"/repos/{DEPLOY}/pulls/{number}", {"state": "closed"})
+            gh.call("DELETE", f"/repos/{DEPLOY}/git/refs/heads/{branch}")
+        return f"#{number}: closed; {why}"
+
+    if dry_run:
+        return f"#{number}: would move onto main {base[:7]}"
+    # One new commit on main with only this app changed. The branch moves to it
+    # in one step, so the PR never shows an empty or partial diff.
+    tree = gh.call("GET", f"/repos/{DEPLOY}/git/commits/{base}")["tree"]["sha"]
+    new_tree = gh.call("POST", f"/repos/{DEPLOY}/git/trees", {"base_tree": tree, "tree": [
+        {"path": "release.json", "mode": "100644", "type": "blob",
+         "content": dump({**main, "apps": {**main["apps"], name: commit}})}]})["sha"]
+    new = gh.call("POST", f"/repos/{DEPLOY}/git/commits",
+                  {"message": head["message"], "tree": new_tree, "parents": [base]})["sha"]
+    gh.call("PATCH", f"/repos/{DEPLOY}/git/refs/heads/{branch}", {"sha": new, "force": True})
+    return f"#{number}: moved onto main {base[:7]}; still {name} {commit[:12]}"
+
+
+def refresh(gh, dry_run: bool) -> str:
+    base = gh.call("GET", f"/repos/{DEPLOY}/git/ref/heads/main")["object"]["sha"]
+    main, _ = read_release(gh, base)
+    lines = []
+    for pr in gh.call("GET", f"/repos/{DEPLOY}/pulls?state=open&per_page=100"):
+        try:
+            line = refresh_pr(gh, pr, base, main, dry_run)
+        except ProposeError as e:  # one bad PR doesn't stop the others
+            line = f"#{pr['number']}: {e}"
+        if line:
+            lines.append(line)
+    return "\n".join(lines) or "open release PRs are all on main"
+
+
 # --- running --------------------------------------------------------------------
 
 def in_container(args: argparse.Namespace) -> None:
     gh = GitHub(bot_token())
     try:
-        print(propose(gh, args.app, args.commit, args.rollback, args.dry_run))
+        print(refresh(gh, args.dry_run) if args.refresh else propose(gh, args.app, args.commit, args.rollback, args.dry_run))
     finally:
         try:
             gh.call("DELETE", "/installation/token")
@@ -242,12 +322,17 @@ def on_the_mac(argv: list[str]) -> int:
 
 def parse(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="propose", description="Open a release PR as the release bot.")
-    p.add_argument("app")
+    p.add_argument("app", nargs="?")
+    p.add_argument("--refresh", action="store_true", help="move open release PRs onto main, or close stale ones")
     p.add_argument("--commit", help="full commit SHA (default: the newest that passed CI)")
     p.add_argument("--rollback", action="store_true", help="go back to the older commit in --commit")
     p.add_argument("--dry-run", action="store_true", help="only show what it would do")
     args = p.parse_args(argv)
-    if not NAME.fullmatch(args.app):
+    if args.refresh:
+        if args.app or args.commit or args.rollback:
+            p.error("--refresh takes no app, --commit or --rollback")
+        return args
+    if not args.app or not NAME.fullmatch(args.app):
         p.error("not a valid app name")
     if args.app not in CHECKS:
         p.error(f"no required check is set for {args.app}; add it to CHECKS")

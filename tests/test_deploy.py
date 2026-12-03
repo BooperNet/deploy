@@ -365,6 +365,7 @@ class Automatic(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.head, self.results, self.applied, self.sent, self.podman_down = "a" * 40, {}, 0, [], False
+        self.refreshed = 0
 
         def run(*cmd, **kw):
             if cmd[:2] == ("git", "ls-remote"):
@@ -377,8 +378,11 @@ class Automatic(unittest.TestCase):
             self.applied += 1
             return self.head, dict(self.results)
 
+        def refresh():
+            self.refreshed += 1
+
         for name, value in (("HOME", Path(tmp.name)), ("log", lambda m: None), ("run", run), ("apply", apply),
-                            ("notify", self.sent.append)):
+                            ("notify", self.sent.append), ("refresh_release_prs", refresh)):
             patch = mock.patch.object(deploy, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -391,12 +395,14 @@ class Automatic(unittest.TestCase):
         self.auto()
         self.auto()
         self.assertEqual((self.applied, self.sent), (1, ["hello: aaaa is live"]))
+        self.assertEqual(self.refreshed, 1)
         self.head = "b" * 40
         self.results = {"hello": ("failed", "boom"), "x": ("refused", "failed before")}
         self.auto()
         self.auto()
         self.assertEqual(self.applied, 2)
         self.assertEqual(self.sent[1:], ["hello: the deploy failed. See ~/Library/Logs/BooperNet/deploy.log"])
+        self.assertEqual(self.refreshed, 2)  # once each time main changed
 
     def test_waiting_tries_again_and_tells_once(self):
         self.results = {"wb": ("waiting", "a run")}
@@ -628,3 +634,17 @@ class Commits(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RefreshingReleasePRs(unittest.TestCase):
+    def test_logs_the_bot_and_never_fails(self):
+        logged = []
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(deploy, "HOME", Path(tmp)), \
+                mock.patch.object(deploy, "log", logged.append), \
+                mock.patch.object(deploy, "run", lambda *c, **k: SimpleNamespace(returncode=1, stdout="#27: moved\n", stderr="")):
+            deploy.refresh_release_prs()
+        self.assertEqual(logged, ["release PRs: #27: moved"])
+        with mock.patch.object(deploy, "log", logged.append), \
+                mock.patch.object(deploy, "run", side_effect=deploy.DeployError("took too long")):
+            deploy.refresh_release_prs()
+        self.assertEqual(logged[-1], "release PRs: took too long")

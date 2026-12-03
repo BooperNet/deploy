@@ -64,6 +64,7 @@ propose hello --dry-run                 # show what it would propose
 propose hello                           # the newest commit on main that passed CI
 propose hello --commit SHA              # a specific commit
 propose hello --commit SHA --rollback   # go back to an older one
+propose --refresh [--dry-run]           # move open release PRs onto main
 ```
 
 It opens a pull request that changes one app's commit in `release.json`. The
@@ -128,6 +129,22 @@ deploy notify test|off
 A release that failed isn't tried again until there's a new one. Notifications
 only say which app went live, failed or is waiting. Anyone who knows the topic
 can read them, and it's only shown when you turn them on.
+
+### Several release PRs at once
+
+Each release PR changes one line of `release.json`, and those lines are next to
+each other. Once one PR merges, git sees the others as conflicting. So after
+`main` changes, `deploy auto` runs `propose --refresh`, which goes through the
+bot's open release PRs:
+
+- If the PR's app is unchanged on `main`, the PR is rebuilt as one new commit on
+  `main` with only that app changed. It's the same release and the same diff,
+  and the checks run again.
+- If `main` changed that app since the PR was opened, the PR is closed with a
+  comment, because what you'd approve is no longer what the PR showed.
+  Propose again.
+- PRs that aren't plain release PRs by the bot (another author, more than one
+  commit, or other changes) are left alone and logged.
 
 ### Requests from the control plane
 
