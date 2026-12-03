@@ -3,7 +3,7 @@
   "probe": "docker.io/curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93",
   "apps": {
     "hello": "9ccf01650703cddd75a864b984afaa5ead3c95d4",
-    "phone-remote": "f9e0a8e3b36dc545776df3505093b050b168f88d",
+    "phone-remote": "5409f479d54a2326fb10be696e6164139e89d194",
     "workbench": "a87b2a45d053ec71f758166da70479aa994ec6de"
   }
 }
