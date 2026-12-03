@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def load(name):
     loader = importlib.machinery.SourceFileLoader(name, str(ROOT / "bin" / name))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    sys.modules[name] = module  # as check.yml does: @dataclass needs it on Python 3.12
     loader.exec_module(module)
     return module
 
