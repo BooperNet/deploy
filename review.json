@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "mergers": [
+    "bjornarfl",
+    "boopernet-merge[bot]",
+    "boopernet-deps[bot]"
+  ],
+  "apps": {
+    "hello": {
+      "sensitive": [
+        ".github/",
+        "Containerfile",
+        "compose.yaml"
+      ]
+    },
+    "phone-remote": {
+      "sensitive": [
+        ".github/",
+        "Containerfile",
+        "compose.yaml",
+        "package.json",
+        "src/server/auth.ts",
+        "src/server/",
+        "mac-agent/",
+        "scripts/"
+      ]
+    },
+    "workbench": {
+      "sensitive": [
+        ".github/",
+        "*Containerfile",
+        "*compose.yaml",
+        "*package.json",
+        "Makefile",
+        "bin/",
+        "gateway/",
+        "image/",
+        "tests/",
+        "control/src/server/app.ts",
+        "control/src/server/auth.ts",
+        "control/src/server/config.ts",
+        "control/src/server/control.ts",
+        "control/src/server/exec.ts",
+        "control/src/server/main.ts",
+        "control/src/server/github.ts",
+        "control/src/server/merger.ts",
+        "control/src/server/merge-github.ts",
+        "control/src/server/plans.ts",
+        "control/src/server/plan-ops.ts",
+        "control/src/server/planner.ts",
+        "control/src/web/review.ts",
+        "control/src/web/diff.ts",
+        "control/src/web/components/Diff.tsx",
+        "jobs/",
+        "control/src/server/jobs.ts",
+        "control/src/server/review-github.ts"
+      ]
+    }
+  }
+}

@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Rules for reviewing a release, before the user approves it.
+
+Run by CI on release PRs, from main (like bin/deploy), never on the Mac. For
+each app whose commit moves forward, it reads the commits in between and:
+
+- fails if a commit didn't come through a merged PR, or a PR was merged by
+  someone not listed in review.json;
+- fails if tests were deleted or fewer remain, or a test was skipped or
+  focused;
+- fails if a dependency gets an install script, comes from outside the npm
+  registry, or the app gets an install script of its own;
+- lists, without failing: changes to the app's sensitive paths (first), new
+  packages and versions, new hosts in the code, new ways to run commands, and
+  long opaque strings or binary files.
+
+The rules can't be prompt-injected. They are a first pass, not a full review.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import re
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+OWNER = "BooperNet"
+
+TEST_FILE = re.compile(r"(^|/)(test_[^/]*\.py|[^/]*_test\.py|[^/]*\.(test|spec)\.[cm]?[jt]sx?"
+                       r"|Tests/.*\.swift)$")
+TEST_CASE = {
+    "py": re.compile(r"^\s*(?:async\s+)?def\s+test\w*\s*\(", re.M),
+    "js": re.compile(r"^\s*(?:it|test)(?:\.each\s*\(.*?\))?\s*\(", re.M),
+    "swift": re.compile(r"^\s*@Test\b|^\s*func\s+test\w*\s*\(", re.M),
+}
+SKIP_OR_FOCUS = re.compile(
+    r"\.(?:only|skip|todo)\s*\(|\b(?:xit|xtest|xdescribe|fit|fdescribe)\s*\("
+    r"|@(?:unittest\.)?skip|\bskip(?:If|Unless)?\s*\(|pytest\.mark\.(?:skip|xfail)"
+    r"|\bskipTest\s*\(|\.disabled\s*\(|\.enabled\s*\(\s*if:")
+INSTALL_SCRIPTS = ("preinstall", "install", "postinstall", "prepare")
+NPM_REGISTRY = "https://registry.npmjs.org/"
+HOST = re.compile(r"https?://([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
+RUNS_COMMANDS = re.compile(
+    r"child_process|\bsubprocess\.|\bos\.(?:system|popen)\s*\(|\beval\s*\(|new\s+Function\s*\("
+    r"|\bexecSync\s*\(|\bspawnSync\s*\(|\bspawn\s*\(|\bexecFile\s*\(")
+OPAQUE = re.compile(r"[A-Za-z0-9+/]{120,}={0,2}|[0-9a-fA-F]{128,}")
+LONG_LINE = 500
+LOCKFILE = re.compile(r"(^|/)package-lock\.json$")
+
+
+@dataclass
+class Report:
+    app: str
+    fails: list[str] = field(default_factory=list)
+    sensitive: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def markdown(self) -> str:
+        out = [f"### Review: {self.app}", ""]
+        out.append("**Fails:**" if self.fails else "No rule failed.")
+        out += [f"- {x}" for x in self.fails]
+        if self.sensitive:
+            out += ["", "**Sensitive paths changed** (read these first):"] + [f"- {x}" for x in self.sensitive]
+        if self.notes:
+            out += ["", "**Worth a look:**"] + [f"- {x}" for x in self.notes]
+        return "\n".join(out) + "\n"
+
+
+class ReviewError(Exception):
+    pass
+
+
+def load_config(text: str) -> dict:
+    doc = json.loads(text)
+    if not isinstance(doc, dict) or doc.get("version") != 1:
+        raise ReviewError("review.json: unknown format")
+    mergers = doc.get("mergers")
+    apps = doc.get("apps", {})
+    if not isinstance(mergers, list) or not mergers or not all(isinstance(m, str) and m for m in mergers):
+        raise ReviewError("review.json: mergers must be a list of logins")
+    if not isinstance(apps, dict) or not all(
+            isinstance(a, dict) and isinstance(a.get("sensitive", []), list)
+            and all(isinstance(p, str) for p in a.get("sensitive", [])) for a in apps.values()):
+        raise ReviewError("review.json: apps must map names to {\"sensitive\": [paths]}")
+    return {"mergers": {m.lower() for m in mergers},
+            "sensitive": {k: list(v.get("sensitive", [])) for k, v in apps.items()}}
+
+
+def github_api(token: str | None) -> Callable[[str], object]:
+    def call(path: str) -> object:
+        req = urllib.request.Request(f"https://api.github.com{path}", headers={
+            "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+            **({"Authorization": f"Bearer {token}"} if token else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except (urllib.error.URLError, ValueError, TimeoutError) as e:
+            raise ReviewError(f"GitHub: {path}: {e}") from None
+    return call
+
+
+# --- reading the repository ------------------------------------------------------
+
+def _git(git: Callable, repo: Path, *args: str) -> str:
+    return git(repo, *args).stdout
+
+
+def _show(git: Callable, repo: Path, commit: str, path: str) -> str | None:
+    proc = git(repo, "show", f"{commit}:{path}", check=False)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _files(git: Callable, repo: Path, commit: str) -> list[str]:
+    return [f for f in _git(git, repo, "ls-tree", "-r", "--name-only", commit).splitlines() if f]
+
+
+def _matches(path: str, patterns: list[str]) -> bool:
+    return any(fnmatch.fnmatchcase(path, p) or (p.endswith("/") and path.startswith(p)) for p in patterns)
+
+
+def count_tests(text: str, path: str) -> int:
+    kind = "py" if path.endswith(".py") else "swift" if path.endswith(".swift") else "js"
+    return len(TEST_CASE[kind].findall(text))
+
+
+# --- the rules -------------------------------------------------------------------
+
+def check_provenance(r: Report, app: str, commits: list[str], mergers: set[str], api: Callable) -> None:
+    seen: dict[int, str] = {}
+    for sha in commits:
+        pulls = api(f"/repos/{OWNER}/{app}/commits/{sha}/pulls")
+        merged = [p for p in pulls if isinstance(p, dict) and p.get("merged_at")
+                  and (p.get("base") or {}).get("ref") == "main"] if isinstance(pulls, list) else []
+        if not merged:
+            r.fails.append(f"`{sha[:12]}` didn't come through a merged pull request")
+            continue
+        number = merged[0]["number"]
+        if number not in seen:
+            pr = api(f"/repos/{OWNER}/{app}/pulls/{number}")
+            seen[number] = (((pr or {}).get("merged_by") or {}).get("login") or "") if isinstance(pr, dict) else ""
+        if seen[number].lower() not in mergers:
+            r.fails.append(f"#{number} was merged by {seen[number] or 'someone unknown'}, who isn't in review.json")
+
+
+def check_tests(r: Report, git: Callable, repo: Path, old: str, new: str) -> None:
+    renames = {}
+    for line in _git(git, repo, "diff", "-M", "--name-status", old, new).splitlines():
+        parts = line.split("\t")
+        if parts[0].startswith("R") and len(parts) == 3:
+            renames[parts[1]] = parts[2]
+    old_tests = [f for f in _files(git, repo, old) if TEST_FILE.search(f)]
+    new_tests = set(f for f in _files(git, repo, new) if TEST_FILE.search(f))
+    before = after = 0
+    for f in old_tests:
+        n_old = count_tests(_show(git, repo, old, f) or "", f)
+        before += n_old
+        target = renames.get(f, f)
+        if target not in new_tests:
+            if n_old:
+                r.fails.append(f"`{f}` was deleted, with {n_old} tests")
+            continue
+    for f in new_tests:
+        after += count_tests(_show(git, repo, new, f) or "", f)
+    if after < before:
+        r.fails.append(f"fewer tests: {before} before, {after} after")
+    diff = _git(git, repo, "diff", "-U0", old, new, "--", *sorted(new_tests)) if new_tests else ""
+    current = ""
+    for line in diff.splitlines():
+        if line.startswith("+++ b/"):
+            current = line[6:]
+        elif line.startswith("+") and not line.startswith("+++") and SKIP_OR_FOCUS.search(line):
+            r.fails.append(f"`{current}` skips or focuses a test: `{line[1:].strip()[:120]}`")
+
+
+def _packages(text: str | None) -> dict[str, dict]:
+    if not text:
+        return {}
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return {}
+    pkgs = doc.get("packages") if isinstance(doc, dict) else None
+    return {k: v for k, v in (pkgs or {}).items() if k and isinstance(v, dict)}
+
+
+def check_dependencies(r: Report, git: Callable, repo: Path, old: str, new: str, changed: list[str]) -> None:
+    for path in changed:
+        if LOCKFILE.search(path):
+            before, after = _packages(_show(git, repo, old, path)), _packages(_show(git, repo, new, path))
+            added, bumped = [], []
+            for key, info in sorted(after.items()):
+                name = key.split("node_modules/")[-1]
+                was = before.get(key)
+                if was is None:
+                    added.append(f"{name}@{info.get('version', '?')}")
+                elif was.get("version") != info.get("version"):
+                    bumped.append(f"{name} {was.get('version', '?')} → {info.get('version', '?')}")
+                if info.get("hasInstallScript") and not (was or {}).get("hasInstallScript"):
+                    r.fails.append(f"`{path}`: {name}@{info.get('version', '?')} runs an install script")
+                resolved = info.get("resolved")
+                if info.get("link") or (resolved and not str(resolved).startswith(NPM_REGISTRY)):
+                    if was is None or was.get("resolved") != resolved or was.get("link") != info.get("link"):
+                        r.fails.append(f"`{path}`: {name} doesn't come from the npm registry ({resolved or 'a link'})")
+            removed = sorted(k.split("node_modules/")[-1] for k in before.keys() - after.keys())
+            for label, items in (("new packages", added), ("updated", bumped), ("removed", removed)):
+                if items:
+                    shown = ", ".join(items[:15]) + (f" and {len(items) - 15} more" if len(items) > 15 else "")
+                    r.notes.append(f"`{path}` {label}: {shown}")
+        elif path.endswith("package.json"):
+            def scripts(text: str | None) -> dict:
+                try:
+                    doc = json.loads(text or "{}")
+                except ValueError:
+                    return {}
+                return doc.get("scripts") or {} if isinstance(doc, dict) else {}
+            a, b = scripts(_show(git, repo, old, path)), scripts(_show(git, repo, new, path))
+            for s in INSTALL_SCRIPTS:
+                if b.get(s) and b.get(s) != a.get(s):
+                    r.fails.append(f"`{path}` sets the `{s}` script: `{str(b[s])[:120]}`")
+            other = sorted(k for k in a.keys() | b.keys() if k not in INSTALL_SCRIPTS and a.get(k) != b.get(k))
+            if other:
+                r.notes.append(f"`{path}` changes scripts: {', '.join(other)}")
+
+
+def check_added_lines(r: Report, git: Callable, repo: Path, old: str, new: str, changed: list[str]) -> None:
+    scan = [f for f in changed if not LOCKFILE.search(f)]
+    if not scan:
+        return
+    for line in _git(git, repo, "diff", "--numstat", old, new, "--", *scan).splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0] == "-":
+            r.notes.append(f"`{parts[2]}` is a binary file")
+    # Hosts the code already had. git grep exits with 1 when nothing matches.
+    found = git(repo, "grep", "-h", "-o", "-I", "-E", r"https?://[A-Za-z0-9.-]+", old, "--", check=False)
+    known = set(HOST.findall(found.stdout or ""))
+    hosts: dict[str, str] = {}
+    current = ""
+    for line in _git(git, repo, "diff", "-U0", old, new, "--", *scan).splitlines():
+        if line.startswith("+++ b/"):
+            current = line[6:]
+            continue
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        text = line[1:]
+        for h in HOST.findall(text):
+            if h not in known and not h.endswith((".example", ".example.com", ".invalid", ".test")):
+                hosts.setdefault(h, current)
+        if RUNS_COMMANDS.search(text):
+            r.notes.append(f"`{current}` runs commands or code: `{text.strip()[:120]}`")
+        if OPAQUE.search(text):
+            r.notes.append(f"`{current}` has a long opaque string")
+        elif len(text) > LONG_LINE:
+            r.notes.append(f"`{current}` has a line of {len(text)} characters")
+    for h, where in sorted(hosts.items()):
+        r.notes.append(f"new host `{h}` in `{where}`")
+
+
+def review_app(app: str, old: str, new: str, repo: Path, config: dict, git: Callable, api: Callable) -> Report:
+    r = Report(app)
+    commits = [c for c in _git(git, repo, "rev-list", "--first-parent", f"{old}..{new}").split() if c]
+    if not commits:
+        return r
+    changed = [f for f in _git(git, repo, "diff", "--name-only", old, new).splitlines() if f]
+    try:
+        check_provenance(r, app, commits, config["mergers"], api)
+    except ReviewError as e:
+        r.fails.append(f"couldn't check where the commits came from: {e}")
+    check_tests(r, git, repo, old, new)
+    check_dependencies(r, git, repo, old, new, changed)
+    patterns = config["sensitive"].get(app, [])
+    numstat = {}
+    for line in _git(git, repo, "diff", "--numstat", old, new).splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            numstat[parts[2]] = f"+{parts[0]} −{parts[1]}" if parts[0] != "-" else "binary"
+    r.sensitive = [f"`{f}` ({numstat.get(f, 'changed')})" for f in changed if _matches(f, patterns)]
+    check_added_lines(r, git, repo, old, new, changed)
+    # The same note from many lines is one note.
+    r.notes = list(dict.fromkeys(r.notes))[:60]
+    return r

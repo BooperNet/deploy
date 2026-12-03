@@ -29,6 +29,7 @@ release bot also needs to know which check the app's ruleset requires: see
    all its outside images are pinned by digest. The run's summary links to the
    changes, and says if a release goes back to an older commit. It uses the
    deployer on `main`, so a pull request can't change how it's checked.
+   On release PRs, it also runs the [review rules](#review-rules).
 3. Review those changes **and any changes to `apps/`**, then approve and merge.
    Later commits in the app aren't included. GitHub doesn't let you approve your
    own pull requests, so use the release bot where you can.
@@ -36,6 +37,25 @@ release bot also needs to know which check the app's ruleset requires: see
 To roll back, use `propose` with `--rollback`, then approve and deploy that
 release. **Data isn't rolled
 back.**
+
+## Review rules
+
+[`bin/review`](bin/review) reads every commit between the live release and the
+proposed one, and writes its findings to the check's summary. Like the
+deployer, it and [`review.json`](review.json) come from `main`, so a release PR
+can't change how it's reviewed. It only runs on PRs, so merging past a failed
+review doesn't turn `main` red. Rollbacks aren't reviewed.
+
+**The check fails** if a commit didn't come through a merged PR, a PR was
+merged by someone not in `review.json`, tests were deleted or fewer remain, a
+test was skipped or focused, a dependency gets an install script or comes
+from outside the npm registry, or a `package.json` sets an install script.
+
+**Listed, never failing:** changes to each app's sensitive paths (first), new
+and updated packages, new hosts in the code, new ways to run commands, long
+opaque strings, long lines and binary files.
+
+A failed check means "stop and look". You can still approve and merge.
 
 ## The release bot
 
