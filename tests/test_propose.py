@@ -201,3 +201,103 @@ class RequiredChecks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RefreshGitHub:
+    """deploy with main at M2, and release PRs opened on M1."""
+    M1, M2 = "1" * 40, "2" * 40
+    P = "p@sha256:" + "0" * 64
+
+    def __init__(self):
+        rel = lambda **apps: {"version": 1, "probe": self.P, "apps": {"hello": OLD, "phone-remote": OLD, "workbench": OLD, **apps}}
+        # main moved on: hello was released in another PR.
+        self.files = {self.M1: rel(), self.M2: rel(hello=GOOD)}
+        self.commits = {self.M2: {"tree": {"sha": "tree-m2"}, "parents": [{"sha": self.M1}], "message": "main"}}
+        self.prs, self.writes = [], []
+
+    def pr(self, number, app, commit, base=None, login=bot.BOT_LOGIN, extra=None, parents=None, ref=None):
+        base = base or self.M1
+        head = f"{number:040x}"
+        self.files[head] = {**self.files[base], "apps": {**self.files[base]["apps"], app: commit, **(extra or {})}}
+        self.commits[head] = {"parents": [{"sha": p} for p in (parents or [base])], "message": f"Release {app} {commit[:12]}"}
+        self.prs.append({"number": number, "user": {"login": login},
+                         "head": {"ref": ref or f"release/{app}-{commit[:12]}-{base[:7]}", "sha": head, "repo": {"full_name": bot.DEPLOY}}})
+
+    def call(self, method, path, body=None, missing_ok=False):
+        if method != "GET":
+            self.writes.append((method, path.removeprefix(f"/repos/{bot.DEPLOY}"), body))
+        path, _, query = path.partition("?")
+        tail = path.removeprefix(f"/repos/{bot.DEPLOY}")
+        if tail == "/git/ref/heads/main":
+            return {"object": {"sha": self.M2}}
+        if tail == "/contents/release.json":
+            doc = self.files[query.removeprefix("ref=")]
+            return {"sha": "blob", "content": base64.encodebytes(json.dumps(doc).encode()).decode()}
+        if method == "GET" and tail.startswith("/git/commits/"):
+            return self.commits[tail.split("/")[-1]]
+        if tail == "/pulls":
+            return self.prs
+        if tail == "/git/trees":
+            self.tree = json.loads(body["tree"][0]["content"])
+            return {"sha": "new-tree"}
+        if tail == "/git/commits":
+            return {"sha": "new-commit"}
+        return {}
+
+
+class Refresh(unittest.TestCase):
+    def test_moves_a_conflicting_pr_onto_main_with_only_its_app(self):
+        gh = RefreshGitHub()
+        gh.pr(27, "phone-remote", GOOD)
+        out = bot.refresh(gh, dry_run=False)
+        self.assertIn("#27: moved onto main 2222222", out)
+        self.assertEqual(gh.tree["apps"], {"hello": GOOD, "phone-remote": GOOD, "workbench": OLD})
+        self.assertEqual(gh.tree["probe"], gh.files[gh.M2]["probe"])
+        trees, commits, refs = (w for w in gh.writes)
+        self.assertEqual(trees[2]["base_tree"], "tree-m2")
+        self.assertEqual(commits[2], {"message": f"Release phone-remote {GOOD[:12]}", "tree": "new-tree", "parents": [gh.M2]})
+        self.assertEqual(refs[:2], ("PATCH", f"/git/refs/heads/release/phone-remote-{GOOD[:12]}-1111111"))
+        self.assertEqual(refs[2], {"sha": "new-commit", "force": True})
+
+    def test_closes_a_pr_whose_app_changed_on_main(self):
+        gh = RefreshGitHub()
+        gh.pr(30, "hello", LIVE)  # hello moved to GOOD meanwhile: this diff isn't what you'd approve
+        gh.pr(31, "hello", GOOD)  # the same commit was approved elsewhere
+        out = bot.refresh(gh, dry_run=False)
+        self.assertIn("#30: closed; main changed hello", out)
+        self.assertIn("#31: closed; hello cccccccccccc is already the approved release", out)
+        self.assertEqual([(m, p) for m, p, _ in gh.writes], [
+            ("POST", "/issues/30/comments"), ("PATCH", "/pulls/30"), ("DELETE", f"/git/refs/heads/release/hello-{LIVE[:12]}-1111111"),
+            ("POST", "/issues/31/comments"), ("PATCH", "/pulls/31"), ("DELETE", f"/git/refs/heads/release/hello-{GOOD[:12]}-1111111")])
+
+    def test_leaves_alone_what_isnt_the_bots_plain_release(self):
+        gh = RefreshGitHub()
+        gh.pr(40, "phone-remote", GOOD, login="someone")
+        gh.pr(41, "phone-remote", GOOD, ref="feature/x")
+        gh.pr(42, "phone-remote", GOOD, extra={"workbench": NEWEST})
+        gh.pr(43, "phone-remote", GOOD, parents=[gh.M1, gh.M2])
+        gh.pr(44, "workbench", NEWEST, ref=f"release/workbench-{GOOD[:12]}-1111111")  # branch says another commit
+        gh.pr(45, "phone-remote", GOOD, base=gh.M2)  # already on main
+        out = bot.refresh(gh, dry_run=False)
+        self.assertEqual(gh.writes, [])
+        self.assertEqual(out.splitlines(), ["#42: left alone; it changes more than phone-remote's commit",
+                                            "#43: left alone; its branch isn't one commit by the bot",
+                                            "#44: left alone; it changes more than workbench's commit"])
+
+    def test_dry_run_and_errors(self):
+        gh = RefreshGitHub()
+        gh.pr(27, "phone-remote", GOOD)
+        gh.pr(30, "hello", LIVE)
+        self.assertEqual(bot.refresh(gh, dry_run=True).splitlines()[0], "#27: would move onto main 2222222")
+        self.assertEqual(gh.writes, [])
+        gh.commits.pop(f"{27:040x}")
+        gh.call, real = (lambda m, p, b=None, missing_ok=False: real(m, p, b) if "/git/commits/" + f"{27:040x}" not in p
+                         else (_ for _ in ()).throw(bot.ProposeError("GitHub 500"))), gh.call
+        self.assertIn("#27: GitHub 500", bot.refresh(gh, dry_run=True))
+        self.assertEqual(bot.refresh(RefreshGitHub(), dry_run=False), "open release PRs are all on main")
+
+    def test_arguments(self):
+        self.assertTrue(bot.parse(["--refresh"]).refresh)
+        for argv in (["--refresh", "hello"], ["--refresh", "--commit", GOOD], ["--refresh", "--rollback"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                bot.parse(argv)

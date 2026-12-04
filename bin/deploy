@@ -528,6 +528,17 @@ def notify(text: str) -> None:
         log(f"notification not sent: {type(e).__name__}")
 
 
+def refresh_release_prs() -> None:
+    """Release PRs conflict once another one merges: move them onto main (`propose --refresh`)."""
+    try:
+        proc = run(str(HOME / "bin" / "propose"), "--refresh", check=False, timeout=300)
+    except DeployError as e:
+        log(f"release PRs: {e}")
+        return
+    for line in (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-20:]:
+        log(f"release PRs: {line}")
+
+
 def cmd_auto(args: argparse.Namespace) -> None:
     if auto_file("PAUSED").exists():
         return
@@ -544,6 +555,8 @@ def cmd_auto(args: argparse.Namespace) -> None:
         log("Podman isn't running; trying again later")
         return
     release, results = apply()
+    if release != seen.get("seen"):
+        refresh_release_prs()
     waiting = sorted(n for n, (what, _) in results.items() if what == "waiting")
     for name, (what, msg) in sorted(results.items()):
         if what == "deployed":
