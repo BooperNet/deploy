@@ -4,6 +4,7 @@
   "apps": {
     "hello": "9ccf01650703cddd75a864b984afaa5ead3c95d4",
     "phone-remote": "5409f479d54a2326fb10be696e6164139e89d194",
-    "workbench": "786237e64bd92bcd98a5fff9eaf1684879f11572"
+    "workbench": "786237e64bd92bcd98a5fff9eaf1684879f11572",
+    "flowstate-tm": "a05cd321ecfa7f7ef7cd4af025f572e99465753b"
   }
 }
