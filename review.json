@@ -55,6 +55,21 @@
         "control/src/server/jobs.ts",
         "control/src/server/review-github.ts"
       ]
+    },
+    "flowstate-tm": {
+      "sensitive": [
+        ".github/",
+        "Containerfile",
+        ".containerignore",
+        "compose.yaml",
+        "package.json",
+        "package-lock.json",
+        "vite.server.config.ts",
+        "server/",
+        "shared/",
+        "scripts/",
+        "src/utils/yaml/threatModelValidator.generated.js"
+      ]
     }
   }
 }

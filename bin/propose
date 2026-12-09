@@ -31,7 +31,7 @@ INSTALLATION = "187927001"
 OWNER, DEPLOY = "BooperNet", "BooperNet/deploy"
 SECRET = "release_bot_key"
 # The check each app's ruleset requires. Other apps can't be proposed.
-CHECKS = {"hello": "ci / result", "phone-remote": "result", "workbench": "result"}
+CHECKS = {"hello": "ci / result", "phone-remote": "result", "workbench": "result", "flowstate-tm": "result"}
 ACTIONS_APP = 15368  # the name alone could be faked
 RECENT = 30  # how many commits to look through
 
