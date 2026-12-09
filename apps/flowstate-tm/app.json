@@ -1,0 +1,10 @@
+{
+  "port": 8080,
+  "health": "/healthz",
+  "test_env": {
+    "CF_ACCESS_TEAM_DOMAIN": "test.invalid",
+    "CF_ACCESS_AUD": "made-up-for-the-test",
+    "ALLOWED_EMAILS": "nobody@test.invalid",
+    "SECRET_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+  }
+}

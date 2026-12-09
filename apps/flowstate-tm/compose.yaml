@@ -1,0 +1,53 @@
+# Deployed by bin/deploy, which sets APP_IMAGE to the tested image's ID.
+# FlowState TM at https://flowstate.boopernet.dev (Tunnel + Access).
+#
+# Threat models and users' GitHub tokens (encrypted with flowstate_secret_key)
+# are in SQLite on the flowstate-data volume. Releases don't roll data back,
+# and losing the key only means stored GitHub tokens must be added again.
+services:
+  flowstate:
+    image: ${APP_IMAGE:?set by bin/deploy}
+    pull_policy: never
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CF_ACCESS_TEAM_DOMAIN: boopernet-auth.cloudflareaccess.com
+      CF_ACCESS_AUD_FILE: /run/secrets/flowstate_access_aud
+      # The same allowlist as the other apps.
+      ALLOWED_EMAILS_FILE: /run/secrets/phone_remote_allowed_emails
+      SECRET_KEY_FILE: /run/secrets/flowstate_secret_key
+    secrets:
+      - flowstate_access_aud
+      - phone_remote_allowed_emails
+      - flowstate_secret_key
+    volumes:
+      - flowstate-data:/data
+    # Not published: the Tunnel reaches it as http://flowstate:8080.
+    networks:
+      tunnel:
+        aliases:
+          - flowstate
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+    restart: unless-stopped
+
+volumes:
+  flowstate-data:
+
+networks:
+  tunnel:
+    external: true
+    name: ${TUNNEL_NETWORK:-boopernet-tunnel}
+
+secrets:
+  flowstate_access_aud:
+    external: true
+  phone_remote_allowed_emails:
+    external: true
+  flowstate_secret_key:
+    external: true
