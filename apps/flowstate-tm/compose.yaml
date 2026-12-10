@@ -23,12 +23,15 @@ services:
       GITHUB_APP_CLIENT_ID_FILE: /run/secrets/flowstate_github_client_id
       GITHUB_APP_CLIENT_SECRET_FILE: /run/secrets/flowstate_github_client_secret
       GITHUB_APP_SLUG: boopernet-flowstate
+      # Assistant tab (Claude API key; it expires 2027-01-09).
+      ANTHROPIC_API_KEY_FILE: /run/secrets/flowstate_anthropic_api_key
     secrets:
       - flowstate_access_aud
       - phone_remote_allowed_emails
       - flowstate_secret_key
       - flowstate_github_client_id
       - flowstate_github_client_secret
+      - flowstate_anthropic_api_key
     volumes:
       - flowstate-data:/data
     # Not published: the Tunnel reaches it as http://flowstate:8080.
@@ -60,4 +63,6 @@ secrets:
   flowstate_github_client_id:
     external: true
   flowstate_github_client_secret:
+    external: true
+  flowstate_anthropic_api_key:
     external: true
