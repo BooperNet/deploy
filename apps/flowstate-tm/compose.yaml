@@ -25,6 +25,7 @@ services:
       GITHUB_APP_SLUG: boopernet-flowstate
       # Assistant tab (Claude API key; it expires 2027-01-09).
       ANTHROPIC_API_KEY_FILE: /run/secrets/flowstate_anthropic_api_key
+      ASSISTANT_MODEL: claude-sonnet-5-5
     secrets:
       - flowstate_access_aud
       - phone_remote_allowed_emails
