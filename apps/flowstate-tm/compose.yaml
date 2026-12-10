@@ -1,9 +1,9 @@
 # Deployed by bin/deploy, which sets APP_IMAGE to the tested image's ID.
 # FlowState TM at https://flowstate.boopernet.dev (Tunnel + Access).
 #
-# Threat models and users' GitHub tokens (encrypted with flowstate_secret_key)
-# are in SQLite on the flowstate-data volume. Releases don't roll data back,
-# and losing the key only means stored GitHub tokens must be added again.
+# Threat models and users' GitHub App tokens (encrypted with
+# flowstate_secret_key) are in SQLite on the flowstate-data volume. Releases
+# don't roll data back, and losing the key only means users connect GitHub again.
 services:
   flowstate:
     image: ${APP_IMAGE:?set by bin/deploy}
@@ -19,10 +19,16 @@ services:
       # The same allowlist as the other apps.
       ALLOWED_EMAILS_FILE: /run/secrets/phone_remote_allowed_emails
       SECRET_KEY_FILE: /run/secrets/flowstate_secret_key
+      # GitHub App "BooperNet FlowState" (github.com/apps/boopernet-flowstate).
+      GITHUB_APP_CLIENT_ID_FILE: /run/secrets/flowstate_github_client_id
+      GITHUB_APP_CLIENT_SECRET_FILE: /run/secrets/flowstate_github_client_secret
+      GITHUB_APP_SLUG: boopernet-flowstate
     secrets:
       - flowstate_access_aud
       - phone_remote_allowed_emails
       - flowstate_secret_key
+      - flowstate_github_client_id
+      - flowstate_github_client_secret
     volumes:
       - flowstate-data:/data
     # Not published: the Tunnel reaches it as http://flowstate:8080.
@@ -50,4 +56,8 @@ secrets:
   phone_remote_allowed_emails:
     external: true
   flowstate_secret_key:
+    external: true
+  flowstate_github_client_id:
+    external: true
+  flowstate_github_client_secret:
     external: true
